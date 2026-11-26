@@ -1,9 +1,7 @@
 import asyncio
-import hmac
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR) not in sys.path:
@@ -106,32 +104,6 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(NewAPIError):
             await client.add_quota(123, 500000)
-
-    async def test_bot_checkin_uses_dedicated_key_and_no_admin_credentials(self):
-        secret = "ab" * 32
-        binding_id = "12" * 16
-        client = NewAPIClient(
-            "https://xingya.site", "management-pat", admin_user_id=7, checkin_secret=secret
-        )
-        session = FakeSession([
-            FakeResponse(200, '{"success":true,"data":{"already_claimed":false,"quota_awarded":10000}}')
-        ])
-        client._session = session
-        self.assertEqual(await client.claim_checkin(binding_id), (False, 10000))
-        method, url, kwargs = session.requests[0]
-        self.assertEqual((method, url), ("POST", "https://xingya.site/api/xingya/checkin/bot-claim"))
-        self.assertEqual(kwargs["json"], {"binding_id": binding_id})
-        expected_key = hmac.digest(bytes.fromhex(secret), b"xingya-checkin-bot:claim:v1", "sha256").hex()
-        self.assertEqual(kwargs["headers"]["X-Xingya-Checkin-Key"], expected_key)
-        self.assertNotIn("Authorization", kwargs["headers"])
-        self.assertNotIn("New-Api-User", kwargs["headers"])
-        self.assertFalse(kwargs["allow_redirects"])
-        with patch("fineapi_core.client.time.time", return_value=1795759400):
-            self.assertEqual(
-                client.checkin_authorization_url(123, binding_id),
-                "https://xingya.site/checkin#qq-checkin="
-                + binding_id + ".1795760000.2d32acf7af860cf11781053b90fd2d4db385af5fff6c2a66ac653ddbf878f909",
-            )
 
 
 if __name__ == "__main__":

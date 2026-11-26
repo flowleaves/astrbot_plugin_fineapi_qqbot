@@ -56,12 +56,10 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         self.bot._try_gift = AsyncMock(return_value="")
         self.bot.store = SimpleNamespace(
             get_binding=AsyncMock(return_value=None),
-            get_checkin_binding=AsyncMock(return_value=None),
             create_binding=AsyncMock(return_value=(True, "")),
         )
         self.bot.client = SimpleNamespace(
             base_url="https://site.example",
-            checkin_configured=lambda: False,
             get_user=AsyncMock(return_value={
                 "id": 123, "username": "Alice", "role": 1, "status": 1,
             }),
@@ -134,34 +132,3 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("123", response)
         self.bot.client.get_user.assert_not_awaited()
         self.bot._try_gift.assert_not_awaited()
-
-    async def test_group_checkin_uses_only_the_binding_and_reports_the_award(self):
-        event = group_message("/签到")
-        self.bot.client.checkin_configured = lambda: True
-        self.bot.client.claim_checkin = AsyncMock(return_value=(False, 10000))
-        self.assertEqual(
-            [part async for part in self.bot.checkin(event)],
-            ["请先发送 /绑定 <用户名> <ID>。"],
-        )
-        self.bot.client.claim_checkin.assert_not_awaited()
-
-        self.bot.store.get_checkin_binding.return_value = (123, "fake-binding")
-        response = "".join([part async for part in self.bot.checkin(event)])
-        self.assertIn("签到成功", response)
-        self.assertIn("2.00 芽点", response)
-        self.assertNotIn("123", response)
-        self.bot.client.claim_checkin.assert_awaited_once_with("fake-binding")
-        self.bot._try_gift.assert_not_awaited()
-
-    async def test_group_checkin_prompts_for_website_authorization(self):
-        event = group_message("/签到")
-        self.bot.client.checkin_configured = lambda: True
-        self.bot.store.get_checkin_binding.return_value = (123, "fake-binding")
-        self.bot.client.claim_checkin = AsyncMock(
-            side_effect=NewAPIError("private details", 403, "XINGYA_CHECKIN_BOT_LINK_REQUIRED")
-        )
-        self.bot.client.checkin_authorization_url = lambda uid, binding: "https://site.example/checkin#signed"
-        response = "".join([part async for part in self.bot.checkin(event)])
-        self.assertIn("确认授权", response)
-        self.assertIn("/checkin#signed", response)
-        self.assertNotIn("private details", response)

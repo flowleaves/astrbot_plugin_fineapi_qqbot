@@ -107,18 +107,6 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.store.get_binding("10001"))
         self.assertFalse(await self.store.delete_binding("10001"))
 
-    async def test_checkin_binding_id_survives_restart_and_changes_after_rebind(self):
-        self.assertIsNone(await self.store.get_checkin_binding("10001"))
-        self.assertTrue((await self.store.create_binding("10001", 123, "alice"))[0])
-        first = await self.store.get_checkin_binding("10001")
-        self.assertEqual(first[0], 123)
-        self.assertRegex(first[1], r"^[a-f0-9]{32}$")
-        await self.store.close()
-        self.assertEqual(await self.store.get_checkin_binding("10001"), first)
-        self.assertTrue(await self.store.delete_binding("10001"))
-        self.assertTrue((await self.store.create_binding("10001", 123, "alice"))[0])
-        self.assertNotEqual(await self.store.get_checkin_binding("10001"), first)
-
     async def test_gift_ledger_survives_unbind(self):
         await self.store.create_binding("10001", 123, "alice")
         reserved, state = await self.store.reserve_gift("10001", 123, 500000, "first_bind")
