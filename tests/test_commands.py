@@ -1,10 +1,13 @@
 import importlib.util
 import logging
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+from fineapi_core.store import Store
 
 try:
     from fineapi_core.client import NewAPIError
@@ -169,3 +172,46 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         self.bot.store.get_binding.return_value = {"newapi_user_id": 123, "username": "Alice"}
         response = [part async for part in self.bot.checkin(group_message("/签到"))]
         self.assertEqual(response, ["群内直签配置无效，请联系管理员。"])
+
+
+@unittest.skipUnless(NewAPIError, "aiohttp is not installed")
+class TrialGiftCommandsTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.bot = object.__new__(load_plugin())
+        self.bot.config = {"gift": {"enabled": True, "amount_usd": 1, "new_user_id_after": 8352}}
+        self.bot._ensure_ready = AsyncMock()
+        self.bot.store = Store(Path(directory.name) / "fineapi.db")
+        self.addAsyncCleanup(self.bot.store.close)
+        self.bot.client = SimpleNamespace(
+            get_user=AsyncMock(return_value={"id": 8989, "username": "test-new-user"}),
+            add_quota=AsyncMock(),
+        )
+
+    async def bind_new_account(self):
+        event = group_message("/绑定 test-new-user 8989")
+        return "\n".join([part async for part in self.bot.bind(event)])
+
+    async def claim(self):
+        event = group_message("/试吃奖励")
+        return "\n".join([part async for part in self.bot.claim_gift(event)])
+
+    async def test_new_account_on_previously_rewarded_qq_gets_the_qq_reason(self):
+        await self.bot.store.create_binding("test-sender", 8600, "old-account")
+        await self.bot.store.complete_gift("test-sender", 8600, 500000, "first_bind")
+        await self.bot.store.delete_binding("test-sender")
+
+        response = await self.bind_new_account()
+        self.assertIn("绑定成功", response)
+        self.assertIn("该QQ已经领取过试吃奖励", response)
+        self.assertNotIn("8600", response)
+        self.assertIn("该QQ已经领取过试吃奖励", await self.claim())
+        self.bot.client.add_quota.assert_not_awaited()
+
+    async def test_claim_keeps_the_account_reason_when_another_qq_was_rewarded(self):
+        await self.bot.store.complete_gift("other-sender", 8989, 250000, "first_bind")
+
+        self.assertIn("试吃奖励已经领取过了", await self.bind_new_account())
+        self.assertIn("试吃奖励已经领取过了", await self.claim())
+        self.bot.client.add_quota.assert_not_awaited()

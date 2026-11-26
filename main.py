@@ -529,7 +529,7 @@ class FineAPIQQBot(Star):
             return "找不到绑定记录，请先绑定。"
 
         if not force and str(binding.get("gift_state") or "none") == "granted":
-            return "🎁 试吃奖励已经领取过了。"
+            return await self._gift_already_claimed(qq)
 
         # 老用户（ID <= 阈值）不发放试吃奖励，也不对用户提示；
         # 仍然记录 skipped 便于管理员查询。管理员 force 可人工补发。
@@ -558,7 +558,7 @@ class FineAPIQQBot(Star):
                 await self._sync_binding_gift(
                     qq, "granted", grant_quota, "previously_granted"
                 )
-                return "🎁 试吃奖励已经领取过了。"
+                return await self._gift_already_claimed(qq)
             if grant_state in {"pending", "unknown"}:
                 await self._sync_binding_gift(
                     qq, grant_state, grant_quota, "grant_exists"
@@ -579,7 +579,7 @@ class FineAPIQQBot(Star):
                     await self._sync_binding_gift(
                         qq, "granted", quota, "previously_granted"
                     )
-                    return "🎁 试吃奖励已经领取过了。"
+                    return await self._gift_already_claimed(qq)
                 if reserve_state in {"pending", "unknown"}:
                     return (
                         "⚠️ 试吃奖励状态待核对，为避免重复发放已暂停自动领取。\n"
@@ -641,6 +641,12 @@ class FineAPIQQBot(Star):
             f"🎁 试吃奖励已到账：{format_usd(amount_usd)}"
             f"（{format_yadian(amount_usd * 100)}）"
         )
+
+    async def _gift_already_claimed(self, qq: str) -> str:
+        grant = await self.store.get_gift_grant(platform_id=qq)
+        if grant and grant["state"] == "granted":
+            return "🎁 该QQ已经领取过试吃奖励。"
+        return "🎁 试吃奖励已经领取过了。"
 
     async def _sync_binding_gift(
         self, qq: str, state: str, quota: int, reason: str
