@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import sqlite3
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS bindings (
     gift_quota      INTEGER NOT NULL DEFAULT 0,
     gift_at         INTEGER,
     gift_reason     TEXT,
+    checkin_binding_id TEXT NOT NULL DEFAULT '',
     updated_at      INTEGER NOT NULL
 );
 
@@ -73,6 +75,9 @@ class Store:
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-16000")
         conn.executescript(SCHEMA)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(bindings)")}
+        if "checkin_binding_id" not in columns:
+            conn.execute("ALTER TABLE bindings ADD COLUMN checkin_binding_id TEXT NOT NULL DEFAULT ''")
         conn.commit()
         return conn
 
@@ -104,6 +109,25 @@ class Store:
                 "SELECT * FROM bindings WHERE newapi_user_id = ?", (int(user_id),)
             ).fetchone()
             return dict(row) if row else None
+
+        return await self._call(op)
+
+    async def get_checkin_binding(self, qq: str) -> tuple[int, str] | None:
+        def op(conn: sqlite3.Connection):
+            select = "SELECT newapi_user_id, checkin_binding_id FROM bindings WHERE qq = ?"
+            row = conn.execute(select, (qq,)).fetchone()
+            if row is None:
+                return None
+            if row["checkin_binding_id"]:
+                return row["newapi_user_id"], row["checkin_binding_id"]
+
+            with conn:
+                conn.execute(
+                    "UPDATE bindings SET checkin_binding_id = ? WHERE qq = ? AND checkin_binding_id = ''",
+                    (secrets.token_hex(16), qq),
+                )
+                row = conn.execute(select, (qq,)).fetchone()
+                return (row["newapi_user_id"], row["checkin_binding_id"]) if row else None
 
         return await self._call(op)
 

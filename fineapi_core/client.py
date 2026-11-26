@@ -10,8 +10,11 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -33,11 +36,24 @@ class NewAPIClient:
         admin_user_id: int = 0,
         timeout_seconds: int = 10,
         max_concurrent_requests: int = 12,
+        checkin_secret: str = "",
     ):
         self.base_url = (base_url or "").strip().rstrip("/")
         if self.base_url and not self.base_url.startswith(("http://", "https://")):
             self.base_url = "https://" + self.base_url
         self.access_token = (access_token or "").strip()
+        raw_checkin_secret = checkin_secret.strip()
+        try:
+            secret = bytes.fromhex(raw_checkin_secret) if len(raw_checkin_secret) == 64 else b""
+            site = urlsplit(self.base_url)
+            secure_site = (
+                site.scheme == "https" and site.hostname
+                and not (site.username or site.password or site.query or site.fragment)
+            )
+        except ValueError:
+            secret = b""
+            secure_site = False
+        self._checkin_secret = secret if len(secret) == 32 and secure_site else b""
         self.admin_user_id = int(admin_user_id or 0)
         self.timeout = aiohttp.ClientTimeout(total=max(3, int(timeout_seconds or 10)))
         self._session: aiohttp.ClientSession | None = None
@@ -58,13 +74,19 @@ class NewAPIClient:
                 self._session = aiohttp.ClientSession(timeout=self.timeout)
             return self._session
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, checkin: bool = False) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self.access_token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "fineapi-qqbot/0.5.0 (AstrBot)",
+            "User-Agent": "fineapi-qqbot/0.6.0 (AstrBot)",
         }
+        if checkin:
+            headers["X-Xingya-Checkin-Key"] = hmac.digest(
+                self._checkin_secret, b"xingya-checkin-bot:claim:v1", "sha256"
+            ).hex()
+            return headers
+
+        headers["Authorization"] = f"Bearer {self.access_token}"
         # 仅旧版 NewAPI 需要；rc50 可填 0 不发送。
         if self.admin_user_id > 0:
             headers["New-Api-User"] = str(self.admin_user_id)
@@ -89,10 +111,13 @@ class NewAPIClient:
         payload: dict[str, Any] | None = None,
         *,
         retries: int = 2,
+        checkin: bool = False,
     ) -> dict[str, Any]:
         if not self.base_url:
             raise NewAPIError("插件未配置站点地址（site.base_url）")
-        if not self.access_token:
+        if checkin and not self.checkin_configured():
+            raise NewAPIError("机器人签到需要 HTTPS 站点地址和专用密钥")
+        if not checkin and not self.access_token:
             raise NewAPIError("插件未配置访问令牌（site.access_token）")
 
         url = f"{self.base_url}{path}"
@@ -103,7 +128,8 @@ class NewAPIClient:
                 async with self._semaphore:
                     session = await self._get_session()
                     async with session.request(
-                        method, url, json=payload, headers=self._headers()
+                        method, url, json=payload, headers=self._headers(checkin),
+                        allow_redirects=not checkin,
                     ) as resp:
                         text = await resp.text()
                         content_type = (resp.headers.get("Content-Type") or "").lower()
@@ -176,6 +202,28 @@ class NewAPIClient:
             },
             retries=0,
         )
+
+    def checkin_configured(self) -> bool:
+        return bool(self._checkin_secret)
+
+    def checkin_authorization_url(self, user_id: int, binding_id: str) -> str:
+        expires = int(time.time()) + 600
+        payload = f"xingya-checkin-bot:v1:{user_id}:{binding_id}:{expires}".encode("ascii")
+        signature = hmac.digest(self._checkin_secret, payload, "sha256").hex()
+        return f"{self.base_url}/checkin#qq-checkin={binding_id}.{expires}.{signature}"
+
+    async def claim_checkin(self, binding_id: str) -> tuple[bool, int]:
+        response = await self._request(
+            "POST", "/api/xingya/checkin/bot-claim", {"binding_id": binding_id},
+            retries=0, checkin=True,
+        )
+        data = response.get("data")
+        if isinstance(data, dict):
+            already = data.get("already_claimed")
+            quota = data.get("quota_awarded")
+            if type(already) is bool and type(quota) is int and quota >= 0:
+                return already, quota
+        raise NewAPIError("站点未返回可确认的签到结果")
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:

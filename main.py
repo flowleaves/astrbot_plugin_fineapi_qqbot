@@ -1,4 +1,4 @@
-"""星芽 QQ 助手：账号绑定、试吃奖励和站内签到入口。"""
+"""星芽 QQ 助手：账号绑定、试吃奖励和每日签到。"""
 
 from __future__ import annotations
 
@@ -61,6 +61,7 @@ class FineAPIQQBot(Star):
             max_concurrent_requests=int(
                 self._cfg("site.max_concurrent_requests", 12) or 12
             ),
+            checkin_secret=str(self._cfg("checkin.secret", "")),
         )
         self._ready = False
         self._ready_lock = asyncio.Lock()
@@ -281,7 +282,7 @@ class FineAPIQQBot(Star):
             yield event.plain_result("绑定失败：插件内部错误，请稍后重试。")
             return
 
-        lines = ["✅ 绑定成功。发送 /签到 打开站内签到入口。"]
+        lines = ["✅ 绑定成功。发送 /签到 领取每日签到奖励。"]
         if legacy_order:
             lines.append("下次可使用 /绑定 <用户名> <ID>。")
         try:
@@ -328,9 +329,15 @@ class FineAPIQQBot(Star):
     async def checkin(self, event: AstrMessageEvent):
         if not self._allowed(event):
             return
+        qq = str(event.get_sender_id()).strip()
+        direct = self.client.checkin_configured()
         try:
             await self._ensure_ready()
-            if not await self.store.get_binding(str(event.get_sender_id()).strip()):
+            binding = (
+                await self.store.get_checkin_binding(qq) if direct
+                else await self.store.get_binding(qq)
+            )
+            if not binding:
                 yield event.plain_result(BIND_REQUIRED)
                 return
         except Exception:
@@ -342,10 +349,42 @@ class FineAPIQQBot(Star):
         if not base_url:
             yield event.plain_result("签到入口暂未配置，请联系管理员。")
             return
-        yield event.plain_result(
-            "请用已绑定的星芽账号登录网站，打开签到页并领取今日奖励：\n"
-            f"{base_url}/checkin"
-        )
+        if not direct:
+            yield event.plain_result(
+                "请用已绑定的星芽账号登录网站，打开签到页并领取今日奖励：\n"
+                f"{base_url}/checkin"
+            )
+            return
+
+        user_id, binding_id = binding
+        try:
+            already, quota = await self.client.claim_checkin(binding_id)
+        except NewAPIError as exc:
+            if exc.code == "XINGYA_CHECKIN_BOT_LINK_REQUIRED":
+                url = self.client.checkin_authorization_url(user_id, binding_id)
+                yield event.plain_result(
+                    "请用本次绑定的星芽账号登录网站，确认授权机器人签到。"
+                    "链接 10 分钟内有效，授权后回到当前会话再发送 /签到。\n"
+                    f"{url}"
+                )
+            elif exc.status == 404:
+                yield event.plain_result(f"机器人签到暂未开通，请打开网页签到：\n{base_url}/checkin")
+            elif exc.code == "XINGYA_CHECKIN_BOT_PAUSED":
+                yield event.plain_result("星芽签到暂时停止领取。")
+            elif exc.code == "XINGYA_CHECKIN_BOT_GROUP_UNAVAILABLE":
+                yield event.plain_result("当前账号暂不能使用签到分组。")
+            elif exc.status == 429:
+                yield event.plain_result("请求过于频繁，请稍后再试。")
+            else:
+                yield event.plain_result("暂时无法确认签到结果，请稍后重试或在站内查看。")
+            return
+        except Exception:
+            logger.exception("[fineapi] 机器人签到异常")
+            yield event.plain_result("暂时无法确认签到结果，请稍后重试或在站内查看。")
+            return
+
+        result = "今日已签到" if already else "✅ 签到成功"
+        yield event.plain_result(f"{result}，签到额度：{self._fmt_quota(quota)}。")
 
     @filter.command("星芽帮助", alias={"芽点帮助", "帮助", "用户命令", "管理命令"})
     async def help_cmd(self, event: AstrMessageEvent):
@@ -356,7 +395,7 @@ class FineAPIQQBot(Star):
             "/绑定 <用户名> <ID>  绑定星芽账号",
             "/解绑  解除绑定",
             "/试吃奖励  领取首次绑定的试吃奖励",
-            "/签到  打开站内签到页",
+            "/签到  领取星芽每日签到奖励",
         ]
         if self._is_admin(event):
             lines.extend([
