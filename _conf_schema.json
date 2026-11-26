@@ -7,7 +7,7 @@
         "description": "站点地址",
         "type": "string",
         "default": "https://xingya.site",
-        "hint": "星芽站点根地址，绑定后的 /签到 会返回此站点的 /checkin 页面"
+        "hint": "星芽站点根地址，群内直签需要 HTTPS"
       },
       "access_token": {
         "description": "管理员个人访问令牌（PAT）",
@@ -40,6 +40,19 @@
         "type": "int",
         "default": 500000,
         "hint": "星芽默认 500000；不要随意修改"
+      }
+    }
+  },
+  "checkin": {
+    "description": "QQ群直接签到",
+    "type": "object",
+    "items": {
+      "direct_secret": {
+        "description": "群内直签专用密钥",
+        "type": "string",
+        "default": "",
+        "secret": true,
+        "hint": "填写与 NewAPI 的 XINGYA_QQ_BOT_CHECKIN_SECRET 相同的密钥（64 个十六进制字符）"
       }
     }
   },

@@ -60,6 +60,7 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.bot.client = SimpleNamespace(
             base_url="https://site.example",
+            checkin_configured=lambda: False,
             get_user=AsyncMock(return_value={
                 "id": 123, "username": "Alice", "role": 1, "status": 1,
             }),
@@ -132,3 +133,39 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("123", response)
         self.bot.client.get_user.assert_not_awaited()
         self.bot._try_gift.assert_not_awaited()
+
+    async def test_group_checkin_uses_the_current_senders_binding(self):
+        self.bot.client.checkin_configured = lambda: True
+        self.bot.client.claim_checkin = AsyncMock(return_value=(False, 10000))
+        event = group_message("/签到 someone 9999")
+        self.assertEqual(
+            [part async for part in self.bot.checkin(event)],
+            ["请先发送 /绑定 <用户名> <ID>。"],
+        )
+        self.bot.client.claim_checkin.assert_not_awaited()
+
+        self.bot.store.get_binding.return_value = {"newapi_user_id": 123, "username": "Alice"}
+        response = "".join([part async for part in self.bot.checkin(event)])
+        self.bot.client.claim_checkin.assert_awaited_once_with(123, "Alice")
+        self.assertIn("签到成功", response)
+        self.assertIn("2.00 芽点", response)
+        self.assertNotIn("Alice", response)
+        self.assertNotIn("123", response)
+        self.assertNotIn("https://", response)
+        self.bot._try_gift.assert_not_awaited()
+
+    async def test_group_checkin_handles_binding_failure_without_disclosing_details(self):
+        self.bot.client.checkin_configured = lambda: True
+        self.bot.client.claim_checkin = AsyncMock(side_effect=NewAPIError(
+            "internal response details", 403, "XINGYA_QQ_CHECKIN_BINDING_INVALID"
+        ))
+        self.bot.store.get_binding.return_value = {"newapi_user_id": 123, "username": "Alice"}
+        response = "".join([part async for part in self.bot.checkin(group_message("/签到"))])
+        self.assertIn("重新绑定", response)
+        self.assertNotIn("internal response details", response)
+
+    async def test_invalid_direct_checkin_config_does_not_ask_the_user_to_log_in(self):
+        self.bot.config = {"checkin": {"direct_secret": "invalid"}}
+        self.bot.store.get_binding.return_value = {"newapi_user_id": 123, "username": "Alice"}
+        response = [part async for part in self.bot.checkin(group_message("/签到"))]
+        self.assertEqual(response, ["群内直签配置无效，请联系管理员。"])
