@@ -28,11 +28,6 @@ def quota_to_yadian(quota: int | float | None, quota_per_unit: int = DEFAULT_QUO
     return quota_to_usd(quota, quota_per_unit) * YADIAN_PER_USD
 
 
-def yadian_to_quota(yadian: float, quota_per_unit: int = DEFAULT_QUOTA_PER_UNIT) -> int:
-    """把芽点换算成内部 quota（1 芽点 = 5000 quota，默认口径）。"""
-    return int(round(float(yadian) * _unit(quota_per_unit) / YADIAN_PER_USD))
-
-
 def format_usd(value: float) -> str:
     return f"${value:,.4f}"
 

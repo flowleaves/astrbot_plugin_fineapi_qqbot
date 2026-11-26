@@ -98,36 +98,6 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer pat")
 
-    async def test_get_logs_params(self):
-        session = FakeSession(
-            [FakeResponse(200, '{"success":true,"data":{"items":[],"total":0}}')]
-        )
-        client = NewAPIClient("https://xingya.site", "pat")
-        client._session = session
-        await client.get_logs(
-            log_type=5,
-            start_timestamp=100,
-            end_timestamp=200,
-            page=2,
-            page_size=500,
-        )
-        params = session.requests[0][2]["params"]
-        self.assertEqual(params["type"], 5)
-        self.assertEqual(params["p"], 2)
-        self.assertEqual(params["page_size"], 100)
-        self.assertEqual(params["start_timestamp"], 100)
-        self.assertEqual(params["end_timestamp"], 200)
-
-    async def test_get_perf_summary(self):
-        session = FakeSession(
-            [FakeResponse(200, '{"success":true,"data":{"models":[]}}')]
-        )
-        client = NewAPIClient("https://xingya.site", "pat")
-        client._session = session
-        data = await client.get_perf_summary(hours=1)
-        self.assertEqual(data["models"], [])
-        self.assertEqual(session.requests[0][2]["params"]["hours"], 1)
-
     async def test_server_error_no_retry(self):
         client = self.make_client(
             [FakeResponse(500, '{"success":false,"message":"boom"}')]

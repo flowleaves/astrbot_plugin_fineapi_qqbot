@@ -42,7 +42,7 @@ class NewAPIClient:
         self.timeout = aiohttp.ClientTimeout(total=max(3, int(timeout_seconds or 10)))
         self._session: aiohttp.ClientSession | None = None
         self._lock = asyncio.Lock()
-        # 抽奖/绑定集中爆发时，限制同时打到 NewAPI 的请求数，避免 429 与超时。
+        # 绑定请求集中时，限制同时打到 NewAPI 的请求数，避免 429 与超时。
         self._semaphore = asyncio.Semaphore(
             max(1, int(max_concurrent_requests or 12))
         )
@@ -63,7 +63,7 @@ class NewAPIClient:
             "Authorization": f"Bearer {self.access_token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "fineapi-qqbot/0.4.5 (AstrBot)",
+            "User-Agent": "fineapi-qqbot/0.5.0 (AstrBot)",
         }
         # 仅旧版 NewAPI 需要；rc50 可填 0 不发送。
         if self.admin_user_id > 0:
@@ -88,9 +88,7 @@ class NewAPIClient:
         path: str,
         payload: dict[str, Any] | None = None,
         *,
-        params: dict[str, Any] | None = None,
         retries: int = 2,
-        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         if not self.base_url:
             raise NewAPIError("插件未配置站点地址（site.base_url）")
@@ -104,19 +102,9 @@ class NewAPIClient:
             try:
                 async with self._semaphore:
                     session = await self._get_session()
-                    request_timeout = None
-                    if timeout_seconds is not None:
-                        request_timeout = aiohttp.ClientTimeout(
-                            total=max(1.0, float(timeout_seconds))
-                        )
-                    request_kwargs: dict[str, Any] = {
-                        "params": params,
-                        "json": payload,
-                        "headers": self._headers(),
-                    }
-                    if request_timeout is not None:
-                        request_kwargs["timeout"] = request_timeout
-                    async with session.request(method, url, **request_kwargs) as resp:
+                    async with session.request(
+                        method, url, json=payload, headers=self._headers()
+                    ) as resp:
                         text = await resp.text()
                         content_type = (resp.headers.get("Content-Type") or "").lower()
 
@@ -188,65 +176,6 @@ class NewAPIClient:
             },
             retries=0,
         )
-
-    async def get_logs(
-        self,
-        *,
-        log_type: int | None = None,
-        start_timestamp: int | None = None,
-        end_timestamp: int | None = None,
-        page: int = 1,
-        page_size: int = 100,
-        model_name: str | None = None,
-        retries: int = 1,
-        timeout_seconds: float | None = None,
-    ) -> dict[str, Any]:
-        """读取 Dashboard 日志（需要 log:read）。
-
-        返回分页对象：{"page": 1, "page_size": 100, "total": 123, "items": [...]}
-        """
-        params: dict[str, Any] = {
-            "p": max(1, int(page)),
-            "page_size": max(1, min(100, int(page_size))),
-        }
-        if log_type is not None:
-            params["type"] = int(log_type)
-        if start_timestamp is not None:
-            params["start_timestamp"] = int(start_timestamp)
-        if end_timestamp is not None:
-            params["end_timestamp"] = int(end_timestamp)
-        if model_name:
-            params["model_name"] = str(model_name)
-
-        data = await self._request(
-            "GET",
-            "/api/log/",
-            params=params,
-            retries=retries,
-            timeout_seconds=timeout_seconds,
-        )
-        payload = data.get("data")
-        if not isinstance(payload, dict):
-            raise NewAPIError("站点未返回日志数据")
-        return payload
-
-    async def get_pricing(self) -> list[dict[str, Any]]:
-        """读取模型价格表，用于模糊查询时的模型名候选。"""
-        data = await self._request("GET", "/api/pricing")
-        payload = data.get("data")
-        if isinstance(payload, list):
-            return [item for item in payload if isinstance(item, dict)]
-        return []
-
-    async def get_perf_summary(self, hours: int = 1) -> dict[str, Any]:
-        """读取模型性能汇总（公开/登录接口，不需 log 权限）。"""
-        data = await self._request(
-            "GET", "/api/perf-metrics/summary", params={"hours": max(1, int(hours))}
-        )
-        payload = data.get("data")
-        if not isinstance(payload, dict):
-            raise NewAPIError("站点未返回性能数据")
-        return payload
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
