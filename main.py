@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
+from aiohttp import web
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
@@ -23,10 +25,12 @@ try:
     from .fineapi_core.client import NewAPIClient, NewAPIError
     from .fineapi_core.quota import format_quota, format_usd, format_yadian, usd_to_quota
     from .fineapi_core.store import Store
+    from .fineapi_core.web_bridge import QQ_NUMBER, WebBindingBridge
 except ImportError:  # pragma: no cover
     from fineapi_core.client import NewAPIClient, NewAPIError
     from fineapi_core.quota import format_quota, format_usd, format_yadian, usd_to_quota
     from fineapi_core.store import Store
+    from fineapi_core.web_bridge import QQ_NUMBER, WebBindingBridge
 
 PLUGIN_NAME = "astrbot_plugin_fineapi_qqbot"
 BIND_CMD_RE = re.compile(r"/?(?:绑定ID|绑定|bind)(?:\s+(.*))?", re.IGNORECASE | re.DOTALL)
@@ -65,13 +69,42 @@ class FineAPIQQBot(Star):
         )
         self._ready = False
         self._ready_lock = asyncio.Lock()
+        self.web_bridge: WebBindingBridge | None = None
+        self._web_runner: web.AppRunner | None = None
 
     # ---------- 生命周期 ----------
 
     async def initialize(self):
         await self._ensure_ready()
+        if bool(self._cfg("web_binding.enabled", False)):
+            runner = None
+            try:
+                bridge = WebBindingBridge(
+                    self,
+                    str(self._cfg("web_binding.secret", "")).strip(),
+                    str(self._cfg("web_binding.group_id", "")).strip(),
+                    str(self._cfg("web_binding.platform_id", "")).strip(),
+                    str(self._cfg("web_binding.bot_qq", "")).strip(),
+                )
+                if not self._group_allowed(bridge.group_id):
+                    raise ValueError("web binding group must permit group commands")
+                runner = web.AppRunner(bridge.app(), access_log=None)
+                await runner.setup()
+                await web.TCPSite(
+                    runner, str(self._cfg("web_binding.host", "127.0.0.1")),
+                    int(self._cfg("web_binding.port", 8769)),
+                ).start()
+                self._web_runner = runner
+                self.web_bridge = bridge
+                logger.info("[fineapi] 网页 QQ 绑定接口已启动")
+            except Exception:
+                if runner is not None:
+                    await runner.cleanup()
+                logger.exception("[fineapi] 网页 QQ 绑定接口启动失败")
 
     async def terminate(self):
+        if self._web_runner is not None:
+            await self._web_runner.cleanup()
         await self.client.close()
         await self.store.close()
 
@@ -133,15 +166,18 @@ class FineAPIQQBot(Star):
 
     def _allowed(self, event: AstrMessageEvent) -> bool:
         if self._is_group(event):
-            if not bool(self._cfg("binding.allow_group", True)):
-                return False
-            whitelist = [
-                str(item).strip()
-                for item in (self._cfg("access.whitelist_groups", []) or [])
-                if str(item).strip()
-            ]
-            return not whitelist or str(event.get_group_id()) in whitelist
+            return self._group_allowed(str(event.get_group_id()))
         return bool(self._cfg("binding.allow_private", True))
+
+    def _group_allowed(self, group_id: str) -> bool:
+        whitelist = [
+            str(item).strip()
+            for item in (self._cfg("access.whitelist_groups", []) or [])
+            if str(item).strip()
+        ]
+        return bool(self._cfg("binding.allow_group", True)) and (
+            not whitelist or group_id in whitelist
+        )
 
     def _is_admin(self, event: AstrMessageEvent) -> bool:
         try:
@@ -167,6 +203,18 @@ class FineAPIQQBot(Star):
     def _is_old_gift_user(self, user_id: int) -> bool:
         threshold = self._gift_new_user_id_after()
         return threshold > 0 and int(user_id) <= threshold
+
+    def _binding_help(self) -> str:
+        if self._cfg("web_binding.enabled", False) and self.client.base_url:
+            return f"请先在星芽控制台首页绑定 QQ：\n{self.client.base_url}/dashboard"
+        return BIND_REQUIRED
+
+    def _gift_amount_usd(self) -> float:
+        try:
+            amount = float(self._cfg("gift.amount_usd", 1.0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return amount if math.isfinite(amount) and amount > 0 else 0
 
     def _quota_per_unit(self) -> int:
         try:
@@ -230,6 +278,36 @@ class FineAPIQQBot(Star):
     @filter.command("绑定", alias={"绑定ID", "bind"})
     async def bind(self, event: AstrMessageEvent, username: str = "", user_id: str = ""):
         if not self._allowed(event):
+            return
+        if bool(self._cfg("web_binding.enabled", False)):
+            bridge = getattr(self, "web_bridge", None)
+            if not bridge or not self.client.base_url:
+                yield event.plain_result("网页绑定暂不可用，请稍后再试。")
+                return
+            raw = BIND_CMD_RE.fullmatch(str(getattr(event, "message_str", "") or "").strip())
+            requested_name = (raw[1] or "").strip() if raw else username.strip()
+            qq = str(event.get_sender_id()).strip()
+            if not requested_name or len(requested_name) > 64:
+                yield event.plain_result("用法：/绑定 <星芽用户名>。")
+                return
+            if (
+                str(event.get_group_id()) == bridge.group_id
+                and getattr(event, "get_platform_id", lambda: "")() == bridge.platform_id
+                and QQ_NUMBER.fullmatch(qq)
+            ):
+                try:
+                    await self._ensure_ready()
+                    if await self.store.get_binding(qq):
+                        yield event.plain_result(ALREADY_BOUND)
+                        return
+                    bridge.request_binding(requested_name, qq)
+                except Exception:
+                    logger.exception("[fineapi] 群内发起网页绑定失败")
+                    yield event.plain_result("暂时无法发起绑定，请稍后重试。")
+                    return
+            yield event.plain_result(
+                f"请登录星芽，在控制台首页绑定 QQ：\n{self.client.base_url}/dashboard"
+            )
             return
         args = self._parse_bind_args(event, username, user_id)
         if args is None:
@@ -317,7 +395,7 @@ class FineAPIQQBot(Star):
             await self._ensure_ready()
             binding = await self.store.get_binding(qq)
             if not binding:
-                yield event.plain_result(BIND_REQUIRED)
+                yield event.plain_result(self._binding_help())
                 return
             text = await self._try_gift(qq, int(binding["newapi_user_id"]))
             yield event.plain_result(text or "当前没有可领取的试吃奖励。")
@@ -338,7 +416,7 @@ class FineAPIQQBot(Star):
             return
 
         if not binding:
-            yield event.plain_result(BIND_REQUIRED)
+            yield event.plain_result(self._binding_help())
             return
         if not self.client.checkin_configured():
             if str(self._cfg("checkin.direct_secret", "")).strip():
@@ -387,7 +465,11 @@ class FineAPIQQBot(Star):
             return
         lines = [
             "🌱 星芽助手",
-            "/绑定 <用户名> <ID>  绑定星芽账号",
+            (
+                "/绑定 <用户名>  在官方群发起网页绑定"
+                if self._cfg("web_binding.enabled", False)
+                else "/绑定 <用户名> <ID>  绑定星芽账号"
+            ),
             "/解绑  解除绑定",
             "/试吃奖励  领取首次绑定的试吃奖励",
             "/签到  领取星芽每日签到奖励",
@@ -525,7 +607,7 @@ class FineAPIQQBot(Star):
             return "🎁 试吃奖励未开启。"
 
         binding = await self.store.get_binding(qq)
-        if not binding:
+        if not binding or int(binding["newapi_user_id"]) != user_id:
             return "找不到绑定记录，请先绑定。"
 
         if not force and str(binding.get("gift_state") or "none") == "granted":
@@ -537,14 +619,11 @@ class FineAPIQQBot(Star):
             threshold = self._gift_new_user_id_after()
             if str(binding.get("gift_state") or "none") != "skipped":
                 await self.store.set_gift_state(
-                    qq, "skipped", quota=0, reason=f"old_user<={threshold}"
+                    qq, "skipped", quota=0, reason=f"old_user<={threshold}", user_id=user_id
                 )
             return ""
 
-        try:
-            amount_usd = float(self._cfg("gift.amount_usd", 1.0) or 0)
-        except (TypeError, ValueError):
-            amount_usd = 0.0
+        amount_usd = self._gift_amount_usd()
         quota = usd_to_quota(amount_usd, self._quota_per_unit())
         if quota <= 0:
             return "🎁 试吃奖励金额为 0，未发放。"
@@ -556,12 +635,12 @@ class FineAPIQQBot(Star):
             grant_quota = int(grant.get("quota") or quota)
             if grant_state == "granted":
                 await self._sync_binding_gift(
-                    qq, "granted", grant_quota, "previously_granted"
+                    qq, user_id, "granted", grant_quota, "previously_granted"
                 )
                 return await self._gift_already_claimed(qq)
             if grant_state in {"pending", "unknown"}:
                 await self._sync_binding_gift(
-                    qq, grant_state, grant_quota, "grant_exists"
+                    qq, user_id, grant_state, grant_quota, "grant_exists"
                 )
                 return (
                     "⚠️ 试吃奖励状态待核对，为避免重复发放已暂停自动领取。\n"
@@ -572,12 +651,12 @@ class FineAPIQQBot(Star):
             await self.store.add_log(qq, "force_gift", f"uid={user_id} quota={quota}")
         else:
             reserved, reserve_state = await self.store.reserve_gift(
-                qq, user_id, quota, reason
+                qq, user_id, quota, reason, require_binding=True
             )
             if not reserved:
                 if reserve_state == "granted":
                     await self._sync_binding_gift(
-                        qq, "granted", quota, "previously_granted"
+                        qq, user_id, "granted", quota, "previously_granted"
                     )
                     return await self._gift_already_claimed(qq)
                 if reserve_state in {"pending", "unknown"}:
@@ -587,19 +666,20 @@ class FineAPIQQBot(Star):
                     )
                 return "⚠️ 试吃奖励发放状态冲突，请联系管理员核对。"
 
-        await self.store.set_gift_state(qq, "pending", quota=quota, reason=reason)
+        await self.store.set_gift_state(qq, "pending", quota=quota, reason=reason, user_id=user_id)
         try:
             await self.client.add_quota(int(user_id), quota)
         except NewAPIError as exc:
-            # status=0 表示没有拿到有效 HTTP 响应（超时/连接失败），
-            # 无法确认是否已到账，标记 unknown，禁止自动重试。
-            if exc.status == 0:
+            # 连接中断、服务端异常与无法解析的响应可能发生在额度已到账后。
+            if exc.status == 0 or exc.status >= 500 or (
+                200 <= exc.status < 300 and exc.code == "RESPONSE_INVALID"
+            ):
                 if not force:
                     await self.store.mark_gift_unknown(
                         qq, user_id, quota, str(exc.message)[:200]
                     )
                 await self.store.set_gift_state(
-                    qq, "unknown", quota=quota, reason=str(exc.message)[:200]
+                    qq, "unknown", quota=quota, reason=str(exc.message)[:200], user_id=user_id
                 )
                 logger.warning(
                     "[fineapi] 试吃奖励结果未知 qq=%s uid=%s: %s", qq, user_id, exc.message
@@ -609,7 +689,7 @@ class FineAPIQQBot(Star):
             if not force:
                 await self.store.release_gift(qq)
             await self.store.set_gift_state(
-                qq, "failed", quota=quota, reason=str(exc.message)[:200]
+                qq, "failed", quota=quota, reason=str(exc.message)[:200], user_id=user_id
             )
             logger.warning(
                 "[fineapi] 试吃奖励发放失败 qq=%s uid=%s status=%s: %s",
@@ -624,7 +704,7 @@ class FineAPIQQBot(Star):
             if not force:
                 await self.store.mark_gift_unknown(qq, user_id, quota, "unexpected_error")
             await self.store.set_gift_state(
-                qq, "unknown", quota=quota, reason="unexpected_error"
+                qq, "unknown", quota=quota, reason="unexpected_error", user_id=user_id
             )
             logger.exception("[fineapi] 试吃奖励发放异常 qq=%s uid=%s", qq, user_id)
             return "⚠️ 试吃奖励发放出现异常，请联系管理员核对。"
@@ -636,7 +716,7 @@ class FineAPIQQBot(Star):
                 qq,
                 user_id,
             )
-        await self.store.set_gift_state(qq, "granted", quota=quota, reason=reason)
+        await self.store.set_gift_state(qq, "granted", quota=quota, reason=reason, user_id=user_id)
         return (
             f"🎁 试吃奖励已到账：{format_usd(amount_usd)}"
             f"（{format_yadian(amount_usd * 100)}）"
@@ -649,8 +729,8 @@ class FineAPIQQBot(Star):
         return "🎁 试吃奖励已经领取过了。"
 
     async def _sync_binding_gift(
-        self, qq: str, state: str, quota: int, reason: str
+        self, qq: str, user_id: int, state: str, quota: int, reason: str
     ) -> None:
         binding = await self.store.get_binding(qq)
         if binding and str(binding.get("gift_state") or "none") != state:
-            await self.store.set_gift_state(qq, state, quota=quota, reason=reason)
+            await self.store.set_gift_state(qq, state, quota=quota, reason=reason, user_id=user_id)

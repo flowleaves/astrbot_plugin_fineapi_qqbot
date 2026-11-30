@@ -127,20 +127,20 @@ class Store:
                 return False, "user_bound"
             now = int(time.time())
             try:
-                conn.execute(
-                    """
-                    INSERT INTO bindings
-                        (qq, newapi_user_id, username, bound_at,
-                         gift_state, gift_quota, gift_reason, updated_at)
-                    VALUES (?, ?, ?, ?, 'none', 0, NULL, ?)
-                    """,
-                    (str(qq), int(user_id), str(username), now, now),
-                )
-                conn.execute(
-                    "INSERT INTO op_log (qq, action, detail, created_at) VALUES (?, ?, ?, ?)",
-                    (str(qq), "bind", f"user_id={int(user_id)} username={username}", now),
-                )
-                conn.commit()
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO bindings
+                            (qq, newapi_user_id, username, bound_at,
+                             gift_state, gift_quota, gift_reason, updated_at)
+                        VALUES (?, ?, ?, ?, 'none', 0, NULL, ?)
+                        """,
+                        (str(qq), int(user_id), str(username), now, now),
+                    )
+                    conn.execute(
+                        "INSERT INTO op_log (qq, action, detail, created_at) VALUES (?, ?, ?, ?)",
+                        (str(qq), "bind", f"user_id={int(user_id)} username={username}", now),
+                    )
             except sqlite3.IntegrityError:
                 return False, "conflict"
             return True, ""
@@ -157,14 +157,20 @@ class Store:
 
         await self._call(op)
 
-    async def delete_binding(self, qq: str) -> bool:
+    async def delete_binding(self, qq: str, *, user_id: int | None = None) -> bool:
         def op(conn: sqlite3.Connection):
-            cursor = conn.execute("DELETE FROM bindings WHERE qq = ?", (str(qq),))
-            conn.execute(
-                "INSERT INTO op_log (qq, action, detail, created_at) VALUES (?, ?, ?, ?)",
-                (str(qq), "unbind", None, int(time.time())),
-            )
-            conn.commit()
+            where = "qq = ?"
+            args: tuple[Any, ...] = (str(qq),)
+            if user_id is not None:
+                where += " AND newapi_user_id = ?"
+                args += (user_id,)
+            with conn:
+                cursor = conn.execute("DELETE FROM bindings WHERE " + where, args)
+                if cursor.rowcount > 0:
+                    conn.execute(
+                        "INSERT INTO op_log (qq, action, detail, created_at) VALUES (?, ?, ?, ?)",
+                        (str(qq), "unbind", f"user_id={user_id}" if user_id is not None else None, int(time.time())),
+                    )
             return cursor.rowcount > 0
 
         return await self._call(op)
@@ -176,6 +182,7 @@ class Store:
         *,
         quota: int = 0,
         reason: str | None = None,
+        user_id: int | None = None,
     ) -> None:
         if state not in GIFT_STATES:
             raise ValueError(f"invalid gift state: {state}")
@@ -188,9 +195,9 @@ class Store:
                 UPDATE bindings
                    SET gift_state = ?, gift_quota = ?, gift_at = ?,
                        gift_reason = ?, updated_at = ?
-                 WHERE qq = ?
+                 WHERE qq = ? AND (? IS NULL OR newapi_user_id = ?)
                 """,
-                (state, int(quota), gift_at, reason, now, str(qq)),
+                (state, int(quota), gift_at, reason, now, str(qq), user_id, user_id),
             )
             conn.commit()
 
@@ -211,7 +218,8 @@ class Store:
             if not conditions:
                 return None
             row = conn.execute(
-                "SELECT * FROM gift_grants WHERE " + " OR ".join(conditions) + " LIMIT 1",
+                "SELECT * FROM gift_grants WHERE " + " OR ".join(conditions)
+                + " ORDER BY CASE state WHEN 'granted' THEN 0 ELSE 1 END LIMIT 1",
                 args,
             ).fetchone()
             return dict(row) if row else None
@@ -219,7 +227,7 @@ class Store:
         return await self._call(op)
 
     async def reserve_gift(
-        self, platform_id: str, user_id: int, quota: int, reason: str
+        self, platform_id: str, user_id: int, quota: int, reason: str, *, require_binding: bool = False
     ) -> tuple[bool, str]:
         """在调用发放接口前占位，防止并发/重启导致重复发放。"""
 
@@ -233,17 +241,24 @@ class Store:
                 return False, str(row["state"])
             now = int(time.time())
             try:
-                conn.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO gift_grants
                         (platform_id, newapi_user_id, quota, state, reason, created_at)
-                    VALUES (?, ?, ?, 'pending', ?, ?)
+                    SELECT ?, ?, ?, 'pending', ?, ?
+                    WHERE NOT ? OR EXISTS (
+                        SELECT 1 FROM bindings WHERE qq = ? AND newapi_user_id = ?
+                    )
                     """,
-                    (str(platform_id), int(user_id), int(quota), reason, now),
+                    (str(platform_id), int(user_id), int(quota), reason, now,
+                     require_binding, str(platform_id), int(user_id)),
                 )
                 conn.commit()
             except sqlite3.IntegrityError:
+                conn.rollback()
                 return False, "conflict"
+            if cursor.rowcount == 0:
+                return False, "binding_changed"
             return True, "pending"
 
         return await self._call(op)

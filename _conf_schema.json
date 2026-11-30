@@ -56,6 +56,19 @@
       }
     }
   },
+  "web_binding": {
+    "description": "星芽网页 QQ 绑定",
+    "type": "object",
+    "items": {
+      "enabled": { "description": "开启站内绑定", "type": "bool", "default": false },
+      "host": { "description": "内部接口监听地址", "type": "string", "default": "127.0.0.1" },
+      "port": { "description": "内部接口端口", "type": "int", "default": 8769 },
+      "secret": { "description": "内部接口共享密钥（64 位十六进制）", "type": "string", "default": "", "secret": true },
+      "group_id": { "description": "接受网页绑定的官方群号", "type": "string", "default": "" },
+      "platform_id": { "description": "AstrBot OneBot v11 适配器 ID", "type": "string", "default": "" },
+      "bot_qq": { "description": "机器人 QQ 号（适配器连接多个 QQ 时必填）", "type": "string", "default": "" }
+    }
+  },
   "binding": {
     "description": "绑定规则",
     "type": "object",

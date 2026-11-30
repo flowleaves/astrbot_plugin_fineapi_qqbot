@@ -116,6 +116,7 @@ class NewAPIClient:
         *,
         retries: int = 2,
         admin_auth: bool = True,
+        allow_redirects: bool | None = None,
     ) -> dict[str, Any]:
         if not self.base_url:
             raise NewAPIError("插件未配置站点地址（site.base_url）")
@@ -131,7 +132,7 @@ class NewAPIClient:
                     session = await self._get_session()
                     async with session.request(
                         method, url, json=payload, headers=self._headers(admin_auth),
-                        allow_redirects=admin_auth,
+                        allow_redirects=admin_auth if allow_redirects is None else allow_redirects,
                     ) as resp:
                         text = await resp.text()
                         content_type = (resp.headers.get("Content-Type") or "").lower()
@@ -153,6 +154,7 @@ class NewAPIClient:
                                 f"站点返回了非 JSON 响应（HTTP {resp.status}），"
                                 "可能被 Cloudflare 拦截或地址配置错误",
                                 resp.status,
+                                "RESPONSE_INVALID",
                             )
 
                         try:
@@ -161,10 +163,13 @@ class NewAPIClient:
                             raise NewAPIError(
                                 f"站点返回无法解析的 JSON（HTTP {resp.status}）",
                                 resp.status,
+                                "RESPONSE_INVALID",
                             ) from exc
 
                         if not isinstance(data, dict):
-                            raise NewAPIError("站点返回格式异常", resp.status)
+                            raise NewAPIError("站点返回格式异常", resp.status, "RESPONSE_INVALID")
+                        if 200 <= resp.status < 300 and type(data.get("success")) is not bool:
+                            raise NewAPIError("站点返回格式异常", resp.status, "RESPONSE_INVALID")
 
                         if not 200 <= resp.status < 300 or data.get("success") is not True:
                             message = str(data.get("message") or "")
@@ -203,6 +208,7 @@ class NewAPIClient:
                 "value": int(quota),
             },
             retries=0,
+            allow_redirects=False,
         )
 
     def checkin_configured(self) -> bool:
