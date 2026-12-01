@@ -16,7 +16,7 @@ AstrBot 插件，使用 QQ 官方机器人处理新用户群绑定和首次绑�
 
 1. 在 AstrBot 中安装 [星芽 QQ 助手](https://github.com/flowleaves/astrbot_plugin_fineapi_qqbot)，并给新用户群接入 [QQ 官方 Webhook](https://github.com/AstrBotDevs/AstrBot/wiki/zh-platform-qqofficial-webhook) 或 [QQ 官方 WebSocket](https://github.com/AstrBotDevs/AstrBot/wiki/en-platform-qqofficial-websockets)。
 2. 更新 NewAPI 与插件。在插件里填写 `site.base_url` 和管理员 PAT `site.access_token`。查询精确用户名使用 `user:read`，发放试吃使用 `user:write`。
-3. 把新用户群的 `group_openid` 填到 `access.group_openid`。QQ 群号用于邀请用户入群，机器人通过事件里的 `group_openid` 判断是否是配置的群。保持 AstrBot 的 `/` 唤醒前缀，确保官方适配器能接收群 @ 消息。
+3. 在机器人能接收消息的 QQ 群里 @星芽并发送 `/绑定 用户名`。插件读取 QQ 官方事件识别群聊，无需填写群 OpenID。可先只发 `@星芽 /绑定`，插件会回复用法。
 4. 继续使用原来的 `AstrBot/data/plugin_data/astrbot_plugin_fineapi_qqbot/fineapi.db`，原有绑定及发放记录会继续用于去重。
 
 官方机器人只能取得 OpenID。旧 OneBot 的 QQ 号和官方 OpenID 无法直接换算。跨适配器仍按同一星芽账号去重。

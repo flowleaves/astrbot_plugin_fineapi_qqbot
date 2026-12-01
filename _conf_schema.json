@@ -78,17 +78,5 @@
         "hint": "例如 8352 表示星芽平台 ID > 8352 才发放。填 0 表示不限制 ID。"
       }
     }
-  },
-  "access": {
-    "description": "新用户群",
-    "type": "object",
-    "items": {
-      "group_openid": {
-        "description": "收到绑定命令的QQ群 OpenID",
-        "type": "string",
-        "default": "",
-        "hint": "填写 QQ 官方机器人事件里的 group_openid（不是数字群号）。留空时不处理绑定命令。"
-      }
-    }
   }
 }

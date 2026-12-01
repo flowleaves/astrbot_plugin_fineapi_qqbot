@@ -30,7 +30,10 @@ except ImportError:  # pragma: no cover
 
 PLUGIN_NAME = "astrbot_plugin_fineapi_qqbot"
 OFFICIAL_PLATFORMS = {"qq_official", "qq_official_webhook"}
-BIND_CMD_RE = re.compile(r"/?绑定(?:\s+(.+))?")
+BIND_CMD_RE = re.compile(
+    r'\A(?:(?:<@!?[\w-]+>|<qqbot-at-user\s+id="[\w-]+"\s*/>)\s*)?'
+    r'/?绑定(?:\s+(.+))?\Z'
+)
 ALREADY_BOUND = "你已绑定星芽账号。"
 FIRST_BIND_GIFT = "official_group_first_bind"
 
@@ -55,8 +58,6 @@ class FineAPIQQBot(Star):
 
     async def initialize(self):
         await self._ensure_ready()
-        if not str(self._cfg("access.group_openid", "")).strip():
-            logger.warning("[fineapi] 尚未配置新用户群 OpenID，群内绑定未启用")
 
     async def terminate(self):
         await self.client.close()
@@ -140,17 +141,25 @@ class FineAPIQQBot(Star):
             value = 500000
         return value if value > 0 else 500000
 
-    @filter.command("绑定")
+    @filter.regex(BIND_CMD_RE.pattern)
     async def bind(self, event: AstrMessageEvent):
-        group = str(self._cfg("access.group_openid", "")).strip()
         if (
-            not group or event.get_group_id() != group
-            or event.get_platform_name() not in OFFICIAL_PLATFORMS
+            event.get_platform_name() not in OFFICIAL_PLATFORMS
+            or not event.is_at_or_wake_command
         ):
+            return
+        group_id = event.get_group_id()
+        raw_message = event.message_obj.raw_message
+        # The official adapters also give QQ channel events a group_id.
+        if not group_id or getattr(raw_message, "group_openid", None) != group_id:
             return
 
         match = BIND_CMD_RE.fullmatch(event.message_str.strip())
-        username = (match[1] or "").strip() if match else ""
+        if match is None:
+            return
+        # AstrBot's default model runs only while call_llm is false.
+        event.should_call_llm(True)
+        username = (match[1] or "").strip()
         if not username or len(username) > 20:
             yield event.plain_result("用法：/绑定 <星芽用户名>。")
             return

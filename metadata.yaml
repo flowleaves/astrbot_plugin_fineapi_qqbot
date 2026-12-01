@@ -3,7 +3,7 @@ display_name: 星芽助手
 short_desc: 绑定星芽账号、领取试吃奖励
 desc: 在新用户 QQ 群绑定星芽账号，领取首次绑定的试吃奖励。
 help: 在新用户群 @星芽 并发送 /绑定 用户名
-version: 0.8.0
+version: 0.8.1
 author: fineapi
 repo: https://github.com/flowleaves/astrbot_plugin_fineapi_qqbot
 astrbot_version: ">=4.9.2,<5"

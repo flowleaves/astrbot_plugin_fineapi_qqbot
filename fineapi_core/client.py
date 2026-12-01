@@ -68,7 +68,7 @@ class NewAPIClient:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "fineapi-qqbot/0.8.0 (AstrBot)",
+            "User-Agent": "fineapi-qqbot/0.8.1 (AstrBot)",
         }
         headers["Authorization"] = f"Bearer {self.access_token}"
         # 仅旧版 NewAPI 需要；rc50 可填 0 不发送。

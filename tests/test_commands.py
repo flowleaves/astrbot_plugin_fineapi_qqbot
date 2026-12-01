@@ -1,12 +1,13 @@
 import asyncio
 import importlib.util
 import logging
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fineapi_core.store import Store
 
@@ -23,7 +24,16 @@ def load_plugin():
     api.logger = logging.getLogger("fineapi-test")
     event = ModuleType("astrbot.api.event")
     event.AstrMessageEvent = object
-    event.filter = SimpleNamespace(command=lambda *args, **kwargs: lambda method: method)
+    def register_filter(matcher):
+        def decorate(method):
+            method.matches_message = matcher
+            return method
+        return decorate
+
+    event.filter = SimpleNamespace(
+        command=lambda command: register_filter(lambda text: text.split(maxsplit=1)[:1] == [command]),
+        regex=lambda pattern: register_filter(re.compile(pattern).search),
+    )
     star = ModuleType("astrbot.api.star")
     star.Context = object
     star.Star = object
@@ -40,13 +50,21 @@ def load_plugin():
     return plugin.FineAPIQQBot
 
 
-def group_message(text, group="test-group", platform="qq_official_webhook", sender="test-sender"):
+def group_message(
+    text, group="test-group", platform="qq_official_webhook", sender="test-sender",
+    *, channel=False, addressed=True,
+):
     return SimpleNamespace(
         message_str=text,
+        message_obj=SimpleNamespace(
+            raw_message=SimpleNamespace(group_openid=None if channel else group)
+        ),
         get_group_id=lambda: group,
         get_platform_name=lambda: platform,
         get_sender_id=lambda: sender,
         plain_result=lambda text: text,
+        is_at_or_wake_command=addressed,
+        should_call_llm=Mock(),
     )
 
 
@@ -80,14 +98,45 @@ class BindingCommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("✅ 绑定成功。", await self.bind(platform="qq_official"))
         self.bot.client.add_quota.assert_not_awaited()
 
-    async def test_privates_other_groups_and_other_adapters_never_reach_lookup(self):
+    async def test_binds_in_a_qq_group_without_a_configured_group_openid(self):
+        self.bot.config.clear()
+        self.assertIn("试吃奖励已到账", await self.bind(group="other"))
+
+    async def test_old_group_configuration_does_not_restrict_binding(self):
+        self.assertIn("试吃奖励已到账", await self.bind(group="other"))
+
+    async def test_raw_group_at_command_reaches_plugin_and_suppresses_model_fallback(self):
+        event = group_message('<@!123456> /绑定 Alice  张')
+        self.assertTrue(self.bot.bind.matches_message(event.message_str))
+
+        response = [part async for part in self.bot.bind(event)]
+
+        self.assertIn("试吃奖励已到账", response[0])
+        self.bot.client.lookup_binding_user.assert_awaited_once_with("Alice  张")
+        event.should_call_llm.assert_called_once_with(True)
+
+    async def test_qq_at_markup_replies_with_usage_without_using_the_model(self):
+        event = group_message('<qqbot-at-user id="bot-openid"/> /绑定')
+        self.assertTrue(self.bot.bind.matches_message(event.message_str))
+
+        response = [part async for part in self.bot.bind(event)]
+
+        self.assertIn("用法", response[0])
+        self.bot.client.lookup_binding_user.assert_not_awaited()
+        event.should_call_llm.assert_called_once_with(True)
+
+    async def test_normalized_group_at_command_matches_registered_filter(self):
+        event = group_message('绑定 Alice  张', platform="qq_official")
+        self.assertTrue(self.bot.bind.matches_message(event.message_str))
+        self.assertIn("试吃奖励已到账", await self.bind(event.message_str, platform="qq_official"))
+
+    async def test_non_group_or_unaddressed_events_never_reach_lookup(self):
         for source in (
-            {"group": ""}, {"group": "other"}, {"platform": "aiocqhttp"}, {"sender": ""},
+            {"group": ""}, {"channel": True}, {"platform": "aiocqhttp"},
+            {"sender": ""}, {"addressed": False},
         ):
             with self.subTest(source=source):
                 self.assertEqual("", await self.bind(**source))
-        self.bot.config.clear()
-        self.assertEqual("", await self.bind())
         self.bot.client.lookup_binding_user.assert_not_awaited()
 
     async def test_missing_or_long_username_never_reaches_lookup(self):
