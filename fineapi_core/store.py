@@ -117,7 +117,9 @@ class Store:
 
     # ---------- 写入 ----------
 
-    async def create_binding(self, qq: str, user_id: int, username: str) -> tuple[bool, str]:
+    async def create_binding(
+        self, qq: str, user_id: int, username: str, *, gift_reason: str | None = None
+    ) -> tuple[bool, str]:
         def op(conn: sqlite3.Connection):
             if conn.execute("SELECT 1 FROM bindings WHERE qq = ?", (str(qq),)).fetchone():
                 return False, "qq_bound"
@@ -133,9 +135,9 @@ class Store:
                         INSERT INTO bindings
                             (qq, newapi_user_id, username, bound_at,
                              gift_state, gift_quota, gift_reason, updated_at)
-                        VALUES (?, ?, ?, ?, 'none', 0, NULL, ?)
+                        VALUES (?, ?, ?, ?, 'none', 0, ?, ?)
                         """,
-                        (str(qq), int(user_id), str(username), now, now),
+                        (str(qq), int(user_id), str(username), now, gift_reason, now),
                     )
                     conn.execute(
                         "INSERT INTO op_log (qq, action, detail, created_at) VALUES (?, ?, ?, ?)",

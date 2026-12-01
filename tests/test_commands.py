@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import logging
 import sys
@@ -39,179 +40,115 @@ def load_plugin():
     return plugin.FineAPIQQBot
 
 
-def group_message(text):
+def group_message(text, group="test-group", platform="qq_official_webhook", sender="test-sender"):
     return SimpleNamespace(
         message_str=text,
-        get_group_id=lambda: "test-group",
-        get_sender_id=lambda: "test-sender",
-        is_admin=lambda: True,
+        get_group_id=lambda: group,
+        get_platform_name=lambda: platform,
+        get_sender_id=lambda: sender,
         plain_result=lambda text: text,
     )
 
 
 @unittest.skipUnless(NewAPIError, "aiohttp is not installed")
-class CommandsTest(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        bot_class = load_plugin()
-        self.bot = object.__new__(bot_class)
-        self.bot.config = {}
-        self.bot._ensure_ready = AsyncMock()
-        self.bot._try_gift = AsyncMock(return_value="")
-        self.bot.store = SimpleNamespace(
-            get_binding=AsyncMock(return_value=None),
-            create_binding=AsyncMock(return_value=(True, "")),
-        )
-        self.bot.client = SimpleNamespace(
-            base_url="https://site.example",
-            checkin_configured=lambda: False,
-            get_user=AsyncMock(return_value={
-                "id": 123, "username": "Alice", "role": 1, "status": 1,
-            }),
-        )
-
-    async def bind(self, text):
-        return "".join([part async for part in self.bot.bind(group_message(text))])
-
-    async def test_duplicate_binding_does_not_disclose_account(self):
-        self.bot.store.get_binding.return_value = {"username": "private-name", "newapi_user_id": 98765}
-        response = await self.bind("/绑定 Alice 123")
-        self.assertIn("已绑定", response)
-        self.assertNotIn("private-name", response)
-        self.assertNotIn("98765", response)
-        self.bot.client.get_user.assert_not_awaited()
-
-    async def test_bad_format_does_not_lookup_account(self):
-        for text in (
-            "/绑定", "/绑定 Alice", "/绑定 Alice abc", "/绑定 Alice ²",
-            "/绑定 Alice 0", "/绑定 Alice 9223372036854775808",
-        ):
-            with self.subTest(text=text):
-                self.assertIn("用法", await self.bind(text))
-        self.bot.client.get_user.assert_not_awaited()
-
-    async def test_tolerates_formatting_but_requires_exact_account(self):
-        response = await self.bind("  /绑定　００１２３   Alice ")
-        self.assertIn("绑定成功", response)
-        self.assertNotIn("Alice", response)
-        self.bot.store.create_binding.assert_awaited_once_with("test-sender", 123, "Alice")
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 alice 123"))
-        self.bot.store.create_binding.assert_awaited_once()
-
-    async def test_preserves_username_internal_spaces(self):
-        self.bot.client.get_user.return_value["username"] = "Alice  Smith"
-        self.assertIn("绑定成功", await self.bind("绑定 Alice  Smith   123"))
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 Alice Smith 123"))
-        self.bot.store.create_binding.assert_awaited_once_with("test-sender", 123, "Alice  Smith")
-
-    async def test_unknown_id_and_unavailable_site_have_distinct_replies(self):
-        self.bot.client.get_user.side_effect = NewAPIError("record not found", 200)
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 Alice 123"))
-        self.bot.client.get_user.side_effect = NewAPIError("private error detail", 503)
-        response = await self.bind("/绑定 Alice 123")
-        self.assertIn("稍后重试", response)
-        self.assertNotIn("private error detail", response)
-
-    async def test_other_account_binding_is_checked_after_name_matches(self):
-        self.bot.store.create_binding.return_value = (False, "user_bound")
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 Wrong 123"))
-        self.bot.store.create_binding.assert_not_awaited()
-        self.assertIn("已被绑定", await self.bind("/绑定 Alice 123"))
-
-    async def test_admin_cannot_lookup_account_in_a_group(self):
-        event = group_message("/绑定查询 123")
-        response = [part async for part in self.bot.admin_lookup(event, "123")]
-        self.assertEqual(response, ["请私聊机器人执行该管理命令。"])
-        self.bot._ensure_ready.assert_not_awaited()
-
-    async def test_checkin_requires_binding_and_replies_with_site_link(self):
-        event = group_message("/签到")
-        self.assertEqual(
-            [part async for part in self.bot.checkin(event)],
-            ["请先发送 /绑定 <用户名> <ID>。"],
-        )
-        self.bot.store.get_binding.return_value = {"username": "Alice", "newapi_user_id": 123}
-        response = "".join([part async for part in self.bot.checkin(event)])
-        self.assertIn("https://site.example/checkin", response)
-        self.assertNotIn("Alice", response)
-        self.assertNotIn("123", response)
-        self.bot.client.get_user.assert_not_awaited()
-        self.bot._try_gift.assert_not_awaited()
-
-    async def test_group_checkin_uses_the_current_senders_binding(self):
-        self.bot.client.checkin_configured = lambda: True
-        self.bot.client.claim_checkin = AsyncMock(return_value=(False, 10000))
-        event = group_message("/签到 someone 9999")
-        self.assertEqual(
-            [part async for part in self.bot.checkin(event)],
-            ["请先发送 /绑定 <用户名> <ID>。"],
-        )
-        self.bot.client.claim_checkin.assert_not_awaited()
-
-        self.bot.store.get_binding.return_value = {"newapi_user_id": 123, "username": "Alice"}
-        response = "".join([part async for part in self.bot.checkin(event)])
-        self.bot.client.claim_checkin.assert_awaited_once_with(123, "Alice")
-        self.assertIn("签到成功", response)
-        self.assertIn("2.00 芽点", response)
-        self.assertNotIn("Alice", response)
-        self.assertNotIn("123", response)
-        self.assertNotIn("https://", response)
-        self.bot._try_gift.assert_not_awaited()
-
-    async def test_group_checkin_handles_binding_failure_without_disclosing_details(self):
-        self.bot.client.checkin_configured = lambda: True
-        self.bot.client.claim_checkin = AsyncMock(side_effect=NewAPIError(
-            "internal response details", 403, "XINGYA_QQ_CHECKIN_BINDING_INVALID"
-        ))
-        self.bot.store.get_binding.return_value = {"newapi_user_id": 123, "username": "Alice"}
-        response = "".join([part async for part in self.bot.checkin(group_message("/签到"))])
-        self.assertIn("重新绑定", response)
-        self.assertNotIn("internal response details", response)
-
-    async def test_invalid_direct_checkin_config_does_not_ask_the_user_to_log_in(self):
-        self.bot.config = {"checkin": {"direct_secret": "invalid"}}
-        self.bot.store.get_binding.return_value = {"newapi_user_id": 123, "username": "Alice"}
-        response = [part async for part in self.bot.checkin(group_message("/签到"))]
-        self.assertEqual(response, ["群内直签配置无效，请联系管理员。"])
-
-
-@unittest.skipUnless(NewAPIError, "aiohttp is not installed")
-class TrialGiftCommandsTest(unittest.IsolatedAsyncioTestCase):
+class BindingCommandsTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.bot = object.__new__(load_plugin())
-        self.bot.config = {"gift": {"enabled": True, "amount_usd": 1, "new_user_id_after": 8352}}
+        self.bot.config = {"access": {"group_openid": "test-group"}}
         self.bot._ensure_ready = AsyncMock()
         self.bot.store = Store(Path(directory.name) / "fineapi.db")
         self.addAsyncCleanup(self.bot.store.close)
+        self.user = {"id": 8353, "username": "Alice  张", "role": 1, "status": 1}
         self.bot.client = SimpleNamespace(
-            get_user=AsyncMock(return_value={"id": 8989, "username": "test-new-user"}),
+            lookup_binding_user=AsyncMock(return_value=self.user),
             add_quota=AsyncMock(),
         )
 
-    async def bind_new_account(self):
-        event = group_message("/绑定 test-new-user 8989")
-        return "\n".join([part async for part in self.bot.bind(event)])
+    async def bind(self, text="/绑定 Alice  张", **source):
+        return "".join([part async for part in self.bot.bind(group_message(text, **source))])
 
-    async def claim(self):
-        event = group_message("/试吃奖励")
-        return "\n".join([part async for part in self.bot.claim_gift(event)])
+    async def test_new_users_receive_the_trial_automatically_once(self):
+        self.assertIn("试吃奖励已到账", await self.bind())
+        self.assertEqual("你已绑定星芽账号。", await self.bind())
+        self.bot.client.lookup_binding_user.assert_awaited_once_with("Alice  张")
+        self.bot.client.add_quota.assert_awaited_once_with(8353, 500000)
 
-    async def test_new_account_on_previously_rewarded_qq_gets_the_qq_reason(self):
-        await self.bot.store.create_binding("test-sender", 8600, "old-account")
-        await self.bot.store.complete_gift("test-sender", 8600, 500000, "first_bind")
-        await self.bot.store.delete_binding("test-sender")
-
-        response = await self.bind_new_account()
-        self.assertIn("绑定成功", response)
-        self.assertIn("该QQ已经领取过试吃奖励", response)
-        self.assertNotIn("8600", response)
-        self.assertIn("该QQ已经领取过试吃奖励", await self.claim())
+    async def test_user_at_threshold_can_bind_without_receiving_a_trial(self):
+        self.user["id"] = 8352
+        self.assertEqual("✅ 绑定成功。", await self.bind(platform="qq_official"))
         self.bot.client.add_quota.assert_not_awaited()
 
-    async def test_claim_keeps_the_account_reason_when_another_qq_was_rewarded(self):
-        await self.bot.store.complete_gift("other-sender", 8989, 250000, "first_bind")
+    async def test_privates_other_groups_and_other_adapters_never_reach_lookup(self):
+        for source in (
+            {"group": ""}, {"group": "other"}, {"platform": "aiocqhttp"}, {"sender": ""},
+        ):
+            with self.subTest(source=source):
+                self.assertEqual("", await self.bind(**source))
+        self.bot.config.clear()
+        self.assertEqual("", await self.bind())
+        self.bot.client.lookup_binding_user.assert_not_awaited()
 
-        self.assertIn("试吃奖励已经领取过了", await self.bind_new_account())
-        self.assertIn("试吃奖励已经领取过了", await self.claim())
+    async def test_missing_or_long_username_never_reaches_lookup(self):
+        for text in ("/绑定", f"/绑定 {'a' * 21}"):
+            self.assertIn("用法", await self.bind(text))
+        self.bot.client.lookup_binding_user.assert_not_awaited()
+
+    async def test_admin_disabled_and_nonmatching_users_are_not_bound(self):
+        self.assertIn("用户名错误", await self.bind("/绑定 alice"))
+        self.user["role"] = 10
+        self.assertIn("管理员账号", await self.bind())
+        self.user["role"] = 1
+        self.user["status"] = 2
+        self.assertIn("当前不可绑定", await self.bind())
+        self.assertIsNone(await self.bot.store.get_binding("test-sender"))
         self.bot.client.add_quota.assert_not_awaited()
+
+    async def test_historical_onebot_binding_is_kept(self):
+        await self.bot.store.create_binding("12345678", 8353, "Alice  张")
+        self.assertIn("已被绑定", await self.bind())
+        self.assertEqual((await self.bot.store.get_binding("12345678"))["newapi_user_id"], 8353)
+        self.bot.client.add_quota.assert_not_awaited()
+
+    async def test_legacy_grant_blocks_new_official_identity_for_same_account(self):
+        await self.bot.store.complete_gift("12345678", 8353, 250000, "first_bind")
+        self.assertIn("试吃奖励已经领取过了", await self.bind())
+        self.bot.client.add_quota.assert_not_awaited()
+
+    async def test_legacy_official_grant_blocks_same_openid_on_another_account(self):
+        await self.bot.store.complete_gift("test-sender", 8354, 250000, "first_bind")
+        self.assertIn("该QQ已经领取过试吃奖励", await self.bind())
+        self.bot.client.add_quota.assert_not_awaited()
+
+    async def test_same_command_resumes_after_definite_failure(self):
+        self.bot.client.add_quota.side_effect = NewAPIError("rejected", 403)
+        self.assertIn("发放失败", await self.bind())
+        self.bot.client.add_quota.side_effect = None
+
+        self.assertIn("试吃奖励已到账", await self.bind())
+        self.assertEqual(2, self.bot.client.add_quota.await_count)
+
+    async def test_unknown_result_does_not_retry_the_quota_write(self):
+        self.bot.client.add_quota.side_effect = NewAPIError("connection dropped")
+        self.assertIn("发放结果未知", await self.bind())
+        self.assertIn("你已绑定", await self.bind())
+        self.bot.client.add_quota.assert_awaited_once()
+
+    async def test_concurrent_commands_make_at_most_one_quota_write(self):
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def add_quota(*args):
+            started.set()
+            await finish.wait()
+
+        self.bot.client.add_quota.side_effect = add_quota
+        first = asyncio.create_task(self.bind())
+        try:
+            await started.wait()
+            self.assertIn("发放已暂停", await self.bind())
+        finally:
+            finish.set()
+            await first
+        self.bot.client.add_quota.assert_awaited_once()

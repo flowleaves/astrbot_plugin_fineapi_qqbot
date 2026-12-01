@@ -1,7 +1,7 @@
-"""星芽管理 API 和专用签到 API 客户端。
+"""星芽账号查询与试吃奖励 API 客户端。
 
 只使用稳定的 Dashboard 管理接口：
-- GET  /api/user/:id
+- GET  /api/xingya/qq-binding/user
 - POST /api/user/manage   (action=add_quota, mode=add)
 
 认证：Authorization: Bearer <个人访问令牌 PAT>
@@ -10,17 +10,11 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hmac
 import json
-import secrets
-import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
-
-CHECKIN_PATH = "/api/xingya/checkin/qq-bot-claim"
 
 
 class NewAPIError(Exception):
@@ -40,28 +34,16 @@ class NewAPIClient:
         admin_user_id: int = 0,
         timeout_seconds: int = 10,
         max_concurrent_requests: int = 12,
-        direct_checkin_secret: str = "",
     ):
         self.base_url = (base_url or "").strip().rstrip("/")
         if self.base_url and not self.base_url.startswith(("http://", "https://")):
             self.base_url = "https://" + self.base_url
         self.access_token = (access_token or "").strip()
-        self._checkin_key: bytes | None = None
-        checkin_secret = direct_checkin_secret.strip()
-        if len(checkin_secret) == 64:
-            try:
-                key = bytes.fromhex(checkin_secret)
-                site = urlsplit(self.base_url)
-                if (
-                    len(key) == 32 and site.scheme == "https" and site.hostname
-                    and site.username is None and site.password is None
-                    and not (site.query or site.fragment)
-                ):
-                    self._checkin_key = hmac.digest(
-                        key, b"xingya:qq-checkin:aes-gcm:v1", "sha256"
-                    )
-            except ValueError:
-                pass
+        site = urlsplit(self.base_url)
+        if not (site.scheme == "https" and site.hostname and
+                site.username is None and site.password is None and
+                not (site.query or site.fragment or site.path)):
+            self.base_url = ""
         self.admin_user_id = int(admin_user_id or 0)
         self.timeout = aiohttp.ClientTimeout(total=max(3, int(timeout_seconds or 10)))
         self._session: aiohttp.ClientSession | None = None
@@ -82,14 +64,12 @@ class NewAPIClient:
                 self._session = aiohttp.ClientSession(timeout=self.timeout)
             return self._session
 
-    def _headers(self, admin_auth: bool) -> dict[str, str]:
+    def _headers(self) -> dict[str, str]:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "fineapi-qqbot/0.7.0 (AstrBot)",
+            "User-Agent": "fineapi-qqbot/0.8.0 (AstrBot)",
         }
-        if not admin_auth:
-            return headers
         headers["Authorization"] = f"Bearer {self.access_token}"
         # 仅旧版 NewAPI 需要；rc50 可填 0 不发送。
         if self.admin_user_id > 0:
@@ -115,12 +95,10 @@ class NewAPIClient:
         payload: dict[str, Any] | None = None,
         *,
         retries: int = 2,
-        admin_auth: bool = True,
-        allow_redirects: bool | None = None,
     ) -> dict[str, Any]:
         if not self.base_url:
             raise NewAPIError("插件未配置站点地址（site.base_url）")
-        if admin_auth and not self.access_token:
+        if not self.access_token:
             raise NewAPIError("插件未配置访问令牌（site.access_token）")
 
         url = f"{self.base_url}{path}"
@@ -131,8 +109,8 @@ class NewAPIClient:
                 async with self._semaphore:
                     session = await self._get_session()
                     async with session.request(
-                        method, url, json=payload, headers=self._headers(admin_auth),
-                        allow_redirects=admin_auth if allow_redirects is None else allow_redirects,
+                        method, url, json=payload, headers=self._headers(),
+                        allow_redirects=False,
                     ) as resp:
                         text = await resp.text()
                         content_type = (resp.headers.get("Content-Type") or "").lower()
@@ -189,10 +167,15 @@ class NewAPIClient:
 
         raise NewAPIError("请求星芽站点失败") from last_error
 
-    async def get_user(self, user_id: int) -> dict[str, Any]:
-        data = await self._request("GET", f"/api/user/{int(user_id)}")
+    async def lookup_binding_user(self, username: str) -> dict[str, Any]:
+        query = urlencode({"username": username})
+        data = await self._request("GET", f"/api/xingya/qq-binding/user?{query}")
         user = data.get("data")
-        if not isinstance(user, dict):
+        if (
+            not isinstance(user, dict) or not isinstance(user.get("username"), str)
+            or any(type(user.get(field)) is not int for field in ("id", "role", "status"))
+            or user["id"] <= 0
+        ):
             raise NewAPIError("站点未返回用户信息")
         return user
 
@@ -208,38 +191,7 @@ class NewAPIClient:
                 "value": int(quota),
             },
             retries=0,
-            allow_redirects=False,
         )
-
-    def checkin_configured(self) -> bool:
-        return self._checkin_key is not None
-
-    async def claim_checkin(self, user_id: int, username: str) -> tuple[bool, int]:
-        key = self._checkin_key
-        if key is None:
-            raise NewAPIError("QQ 直签需要 HTTPS 站点和有效的签到专用密钥")
-        try:
-            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        except ImportError as exc:
-            raise NewAPIError("插件缺少签到加密依赖", code="CHECKIN_CRYPTO_UNAVAILABLE") from exc
-
-        nonce = secrets.token_bytes(12)
-        data = json.dumps(
-            {"user_id": user_id, "username": username, "issued_at": int(time.time())},
-            ensure_ascii=False, separators=(",", ":"),
-        ).encode()
-        ciphertext = AESGCM(key).encrypt(nonce, data, f"POST {CHECKIN_PATH}".encode())
-        envelope = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
-        response = await self._request(
-            "POST", CHECKIN_PATH, {"envelope": envelope}, retries=0, admin_auth=False,
-        )
-        data = response.get("data")
-        if isinstance(data, dict):
-            already = data.get("already_claimed")
-            quota = data.get("quota_awarded")
-            if type(already) is bool and type(quota) is int and quota >= 0:
-                return already, quota
-        raise NewAPIError("站点未返回可确认的签到结果")
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:

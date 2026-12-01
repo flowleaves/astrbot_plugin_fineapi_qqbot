@@ -1,11 +1,6 @@
-import asyncio
-import base64
-import hmac
-import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR) not in sys.path:
@@ -56,19 +51,23 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         client._session = FakeSession(responses)
         return client
 
-    async def test_get_user(self):
+    async def test_lookup_encodes_the_exact_username(self):
         client = self.make_client(
-            [FakeResponse(200, '{"success":true,"data":{"id":123,"username":"alice"}}')]
+            [FakeResponse(200, '{"success":true,"data":{"id":123,"username":"a & 张","role":1,"status":1}}')]
         )
-        user = await client.get_user(123)
-        self.assertEqual(user["username"], "alice")
+        user = await client.lookup_binding_user("a & 张")
+        self.assertEqual(user["username"], "a & 张")
+        method, url, options = client._session.requests[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(url, "https://xingya.site/api/xingya/qq-binding/user?username=a+%26+%E5%BC%A0")
+        self.assertFalse(options["allow_redirects"])
 
     async def test_success_false(self):
         client = self.make_client(
             [FakeResponse(200, '{"success":false,"message":"User does not exist"}')]
         )
         with self.assertRaises(NewAPIError) as ctx:
-            await client.get_user(123)
+            await client.lookup_binding_user("alice")
         self.assertIn("User does not exist", ctx.exception.message)
 
     async def test_unauthorized(self):
@@ -76,7 +75,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             [FakeResponse(401, '{"success":false,"message":"unauthorized"}')]
         )
         with self.assertRaises(NewAPIError) as ctx:
-            await client.get_user(123)
+            await client.lookup_binding_user("alice")
         self.assertIn("访问令牌", ctx.exception.message)
 
     async def test_non_json(self):
@@ -84,7 +83,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             [FakeResponse(403, "<html>blocked</html>", "text/html")]
         )
         with self.assertRaises(NewAPIError) as ctx:
-            await client.get_user(123)
+            await client.lookup_binding_user("alice")
         self.assertIn("非 JSON", ctx.exception.message)
 
     async def test_add_quota_payload(self):
@@ -109,50 +108,13 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(NewAPIError):
             await client.add_quota(123, 500000)
 
-    async def test_checkin_encrypts_binding_with_separate_credentials(self):
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        secret = "ab" * 32
-        client = NewAPIClient(
-            "https://xingya.site", "admin-token", admin_user_id=7,
-            direct_checkin_secret=secret,
-        )
-        session = FakeSession([
-            FakeResponse(200, '{"success":true,"data":{"already_claimed":false,"quota_awarded":10000}}'),
-            FakeResponse(200, '{"success":true,"data":{"already_claimed":true,"quota_awarded":10000}}'),
-        ])
-        client._session = session
-        with patch("fineapi_core.client.time.time", return_value=1795760000):
-            self.assertEqual(await client.claim_checkin(123, "Alice 测试"), (False, 10000))
-            self.assertEqual(await client.claim_checkin(123, "Alice 测试"), (True, 10000))
-
-        checkin_path = "/api/xingya/checkin/qq-bot-claim"
-        key = hmac.digest(bytes.fromhex(secret), b"xingya:qq-checkin:aes-gcm:v1", "sha256")
-        nonces = []
-        for method, url, options in session.requests:
-            self.assertEqual((method, url), ("POST", "https://xingya.site" + checkin_path))
-            self.assertNotIn("Authorization", options["headers"])
-            self.assertNotIn("New-Api-User", options["headers"])
-            self.assertFalse(options["allow_redirects"])
-            self.assertEqual(set(options["json"]), {"envelope"})
-            packet = base64.urlsafe_b64decode(options["json"]["envelope"] + "===")
-            nonce, ciphertext = packet[:12], packet[12:]
-            nonces.append(nonce)
-            actual = AESGCM(key).decrypt(nonce, ciphertext, ("POST " + checkin_path).encode())
-            self.assertEqual(json.loads(actual), {"user_id": 123, "username": "Alice 测试", "issued_at": 1795760000})
-        self.assertNotEqual(*nonces)
-
-    async def test_checkin_refuses_http_and_does_not_retry_unknown_result(self):
-        secret = "ab" * 32
-        client = NewAPIClient("http://xingya.site", "", direct_checkin_secret=secret)
-        with self.assertRaises(NewAPIError):
-            await client.claim_checkin(123, "Alice")
-        client = NewAPIClient("https://xingya.site", "", direct_checkin_secret=secret)
-        session = FakeSession([FakeResponse(503, '{"success":false}')])
+    async def test_credentials_are_never_sent_to_an_http_site(self):
+        client = NewAPIClient("http://xingya.site", "pat")
+        session = FakeSession([])
         client._session = session
         with self.assertRaises(NewAPIError):
-            await client.claim_checkin(123, "Alice")
-        self.assertEqual(len(session.requests), 1)
+            await client.lookup_binding_user("alice")
+        self.assertEqual(session.requests, [])
 
 
 if __name__ == "__main__":
