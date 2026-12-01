@@ -51,23 +51,19 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         client._session = FakeSession(responses)
         return client
 
-    async def test_lookup_encodes_the_exact_username(self):
+    async def test_get_user(self):
         client = self.make_client(
-            [FakeResponse(200, '{"success":true,"data":{"id":123,"username":"a & 张","role":1,"status":1}}')]
+            [FakeResponse(200, '{"success":true,"data":{"id":123,"username":"alice"}}')]
         )
-        user = await client.lookup_binding_user("a & 张")
-        self.assertEqual(user["username"], "a & 张")
-        method, url, options = client._session.requests[0]
-        self.assertEqual(method, "GET")
-        self.assertEqual(url, "https://xingya.site/api/xingya/qq-binding/user?username=a+%26+%E5%BC%A0")
-        self.assertFalse(options["allow_redirects"])
+        user = await client.get_user(123)
+        self.assertEqual(user["username"], "alice")
 
     async def test_success_false(self):
         client = self.make_client(
             [FakeResponse(200, '{"success":false,"message":"User does not exist"}')]
         )
         with self.assertRaises(NewAPIError) as ctx:
-            await client.lookup_binding_user("alice")
+            await client.get_user(123)
         self.assertIn("User does not exist", ctx.exception.message)
 
     async def test_unauthorized(self):
@@ -75,7 +71,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             [FakeResponse(401, '{"success":false,"message":"unauthorized"}')]
         )
         with self.assertRaises(NewAPIError) as ctx:
-            await client.lookup_binding_user("alice")
+            await client.get_user(123)
         self.assertIn("访问令牌", ctx.exception.message)
 
     async def test_non_json(self):
@@ -83,7 +79,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             [FakeResponse(403, "<html>blocked</html>", "text/html")]
         )
         with self.assertRaises(NewAPIError) as ctx:
-            await client.lookup_binding_user("alice")
+            await client.get_user(123)
         self.assertIn("非 JSON", ctx.exception.message)
 
     async def test_add_quota_payload(self):
@@ -107,14 +103,6 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(NewAPIError):
             await client.add_quota(123, 500000)
-
-    async def test_credentials_are_never_sent_to_an_http_site(self):
-        client = NewAPIClient("http://xingya.site", "pat")
-        session = FakeSession([])
-        client._session = session
-        with self.assertRaises(NewAPIError):
-            await client.lookup_binding_user("alice")
-        self.assertEqual(session.requests, [])
 
 
 if __name__ == "__main__":

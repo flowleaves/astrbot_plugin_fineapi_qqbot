@@ -1,11 +1,11 @@
-"""星芽 QQ 助手：群内账号绑定和试吃奖励。"""
+"""星芽 QQ 助手：账号绑定、试吃奖励和站内签到入口。"""
 
 from __future__ import annotations
 
 import asyncio
-import math
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,21 +21,31 @@ if _PLUGIN_DIR not in sys.path:
 
 try:
     from .fineapi_core.client import NewAPIClient, NewAPIError
-    from .fineapi_core.quota import format_usd, format_yadian, usd_to_quota
+    from .fineapi_core.quota import format_quota, format_usd, format_yadian, usd_to_quota
     from .fineapi_core.store import Store
 except ImportError:  # pragma: no cover
     from fineapi_core.client import NewAPIClient, NewAPIError
-    from fineapi_core.quota import format_usd, format_yadian, usd_to_quota
+    from fineapi_core.quota import format_quota, format_usd, format_yadian, usd_to_quota
     from fineapi_core.store import Store
 
 PLUGIN_NAME = "astrbot_plugin_fineapi_qqbot"
-OFFICIAL_PLATFORMS = {"qq_official", "qq_official_webhook"}
-BIND_CMD_RE = re.compile(
-    r'\A(?:(?:<@!?[\w-]+>|<qqbot-at-user\s+id="[\w-]+"\s*/>)\s*)?'
-    r'/?绑定(?:\s+(.+))?\Z'
-)
-ALREADY_BOUND = "你已绑定星芽账号。"
-FIRST_BIND_GIFT = "official_group_first_bind"
+DEFAULT_SITE_URL = "https://xingya.site"
+BIND_CMD_RE = re.compile(r"/?(?:绑定ID|绑定|bind)(?:\s+(.*))?", re.IGNORECASE | re.DOTALL)
+BIND_USAGE = "用法：/绑定 <用户名> <ID>，例如 /绑定 Alice 123。ID 必须为正整数。"
+BIND_REQUIRED = "请先发送 /绑定 <用户名> <ID>。"
+BIND_MISMATCH = "绑定失败：ID 或用户名错误。"
+ALREADY_BOUND = "你已绑定星芽账号。更换账号前请先发送 /解绑。"
+FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+MAX_USER_ID = 2**63 - 1
+
+GIFT_STATE_LABELS = {
+    "none": "未发放",
+    "pending": "发放中",
+    "granted": "已发放",
+    "failed": "发放失败",
+    "unknown": "状态待核对",
+    "skipped": "不发放（老用户）",
+}
 
 
 class FineAPIQQBot(Star):
@@ -45,7 +55,7 @@ class FineAPIQQBot(Star):
         self.data_dir = self._resolve_data_dir()
         self.store = Store(self.data_dir / "fineapi.db")
         self.client = NewAPIClient(
-            str(self._cfg("site.base_url", "https://xingya.site")),
+            str(self._cfg("site.base_url", DEFAULT_SITE_URL)),
             str(self._cfg("site.access_token", "")),
             admin_user_id=int(self._cfg("site.admin_user_id", 0) or 0),
             timeout_seconds=int(self._cfg("site.timeout_seconds", 10) or 10),
@@ -55,6 +65,8 @@ class FineAPIQQBot(Star):
         )
         self._ready = False
         self._ready_lock = asyncio.Lock()
+
+    # ---------- 生命周期 ----------
 
     async def initialize(self):
         await self._ensure_ready()
@@ -116,6 +128,35 @@ class FineAPIQQBot(Star):
                 return default
         return default if node is None else node
 
+    def _is_group(self, event: AstrMessageEvent) -> bool:
+        return bool(event.get_group_id())
+
+    def _allowed(self, event: AstrMessageEvent) -> bool:
+        if self._is_group(event):
+            if not bool(self._cfg("binding.allow_group", True)):
+                return False
+            whitelist = [
+                str(item).strip()
+                for item in (self._cfg("access.whitelist_groups", []) or [])
+                if str(item).strip()
+            ]
+            return not whitelist or str(event.get_group_id()) in whitelist
+        return bool(self._cfg("binding.allow_private", True))
+
+    def _is_admin(self, event: AstrMessageEvent) -> bool:
+        try:
+            if event.is_admin():
+                return True
+        except Exception:
+            pass
+        qq = str(event.get_sender_id()).strip()
+        admins = {
+            str(item).strip()
+            for item in (self._cfg("access.admin_qqs", []) or [])
+            if str(item).strip()
+        }
+        return qq in admins
+
     def _gift_new_user_id_after(self) -> int:
         try:
             value = int(self._cfg("gift.new_user_id_after", 8352) or 0)
@@ -127,13 +168,6 @@ class FineAPIQQBot(Star):
         threshold = self._gift_new_user_id_after()
         return threshold > 0 and int(user_id) <= threshold
 
-    def _gift_amount_usd(self) -> float:
-        try:
-            amount = float(self._cfg("gift.amount_usd", 1.0) or 0)
-        except (TypeError, ValueError):
-            return 0
-        return amount if math.isfinite(amount) and amount > 0 else 0
-
     def _quota_per_unit(self) -> int:
         try:
             value = int(self._cfg("site.quota_per_unit", 500000) or 500000)
@@ -141,153 +175,433 @@ class FineAPIQQBot(Star):
             value = 500000
         return value if value > 0 else 500000
 
-    @filter.regex(BIND_CMD_RE.pattern)
-    async def bind(self, event: AstrMessageEvent):
-        if (
-            event.get_platform_name() not in OFFICIAL_PLATFORMS
-            or not event.is_at_or_wake_command
-        ):
-            return
-        group_id = event.get_group_id()
-        raw_message = event.message_obj.raw_message
-        # The official adapters also give QQ channel events a group_id.
-        if not group_id or getattr(raw_message, "group_openid", None) != group_id:
-            return
+    def _fmt_quota(self, quota: int | float | None) -> str:
+        return format_quota(
+            quota,
+            self._quota_per_unit(),
+            show_yadian=bool(self._cfg("ui.show_yadian", True)),
+            show_cny=bool(self._cfg("ui.show_cny", False)),
+            exchange_rate=float(self._cfg("ui.exchange_rate", 7.2) or 7.2),
+        )
 
-        match = BIND_CMD_RE.fullmatch(event.message_str.strip())
-        if match is None:
+    @staticmethod
+    def _parse_bind_args(
+        event: AstrMessageEvent, username_arg: str, user_id_arg: str
+    ) -> tuple[str, int, bool] | None:
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        match = BIND_CMD_RE.fullmatch(raw)
+        args = (match[1] or "") if match else f"{username_arg} {user_id_arg}".strip()
+        parts = args.rsplit(None, 1)
+        if len(parts) != 2:
+            return None
+
+        username, raw_id = parts
+        digits = raw_id.translate(FULLWIDTH_DIGITS)
+        legacy_order = False
+        if not (digits.isascii() and digits.isdecimal()):
+            raw_id, username = args.split(None, 1)
+            digits = raw_id.translate(FULLWIDTH_DIGITS)
+            legacy_order = True
+
+        digits = digits.lstrip("0")
+        if not (1 <= len(digits) <= 19 and digits.isascii() and digits.isdecimal()):
+            return None
+        user_id = int(digits)
+        if user_id > MAX_USER_ID:
+            return None
+        return username, user_id, legacy_order
+
+    def _admin_command_error(self, event: AstrMessageEvent) -> str | None:
+        if not self._is_admin(event):
+            return "该命令仅管理员可用。"
+        if self._is_group(event):
+            return "请私聊机器人执行该管理命令。"
+        return None
+
+    @staticmethod
+    def _fmt_time(timestamp: Any) -> str:
+        try:
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(int(timestamp)))
+        except (TypeError, ValueError, OSError):
+            return "-"
+
+    # ---------- 用户命令 ----------
+
+    @filter.command("绑定", alias={"绑定ID", "bind"})
+    async def bind(self, event: AstrMessageEvent, username: str = "", user_id: str = ""):
+        if not self._allowed(event):
             return
-        # AstrBot's default model runs only while call_llm is false.
-        event.should_call_llm(True)
-        username = (match[1] or "").strip()
-        if not username or len(username) > 20:
-            yield event.plain_result("用法：/绑定 <星芽用户名>。")
+        args = self._parse_bind_args(event, username, user_id)
+        if args is None:
+            yield event.plain_result(BIND_USAGE)
             return
-        openid = event.get_sender_id()
-        if not openid:
-            return
+        username, uid, legacy_order = args
+        qq = str(event.get_sender_id()).strip()
 
         try:
             await self._ensure_ready()
-            binding = await self.store.get_binding(openid)
-            if binding is not None:
-                # The same command may resume a first binding after a definite
-                # issuance failure or a restart before the grant was reserved.
-                if (binding["username"] != username
-                    or binding["gift_reason"] != FIRST_BIND_GIFT
-                    or binding["gift_state"] not in {"none", "failed"}):
-                    yield event.plain_result(ALREADY_BOUND)
-                    return
-                user_id = binding["newapi_user_id"]
+            if await self.store.get_binding(qq):
+                yield event.plain_result(ALREADY_BOUND)
+                return
 
             try:
-                user = await self.client.lookup_binding_user(username)
+                user = await self.client.get_user(uid)
             except NewAPIError as exc:
-                if exc.status == 404:
-                    yield event.plain_result("绑定失败：用户名错误。")
+                # NewAPI 的 GetUser 可能用 HTTP 200 返回 GORM 的记录不存在错误。
+                if exc.status == 404 or (
+                    exc.status == 200 and exc.message.strip().lower() in {
+                        "record not found", "user does not exist", "用户不存在",
+                    }
+                ):
+                    yield event.plain_result(BIND_MISMATCH)
                 else:
                     logger.warning("[fineapi] 无法查询绑定目标，站点状态码=%s", exc.status)
                     yield event.plain_result("绑定失败：暂时无法查询星芽账号，请稍后重试。")
                 return
-            if user["username"] != username or (binding is not None and user["id"] != user_id):
-                yield event.plain_result("绑定失败：用户名错误。")
+
+            if str(user.get("id")) != str(uid) or user.get("username") != username:
+                yield event.plain_result(BIND_MISMATCH)
                 return
-            if user["role"] >= 10:
+            if int(user.get("role") or 1) >= 10 and bool(self._cfg("binding.block_admin", True)):
                 yield event.plain_result("该账号为管理员账号，已禁止绑定。")
                 return
-            if user["status"] != 1:
+            if int(user.get("status", 1)) != 1:
                 yield event.plain_result("该账号当前不可绑定。")
                 return
 
-            user_id = user["id"]
-            if binding is None:
-                created, reason = await self.store.create_binding(
-                    openid, user_id, username, gift_reason=FIRST_BIND_GIFT
-                )
-                if not created:
-                    yield event.plain_result({
-                        "qq_bound": ALREADY_BOUND,
-                        "user_bound": "该星芽账号已被绑定。",
-                    }.get(reason, "绑定失败：数据写入冲突，请稍后重试。"))
-                    return
+            created, reason = await self.store.create_binding(qq, uid, username)
+            if not created:
+                message = {
+                    "qq_bound": ALREADY_BOUND,
+                    "user_bound": "该星芽账号已被绑定。",
+                }.get(reason, "绑定失败：数据写入冲突，请稍后重试。")
+                yield event.plain_result(message)
+                return
         except Exception:
             logger.exception("[fineapi] 绑定异常")
             yield event.plain_result("绑定失败：插件内部错误，请稍后重试。")
             return
 
-        message = "✅ 绑定成功。" if binding is None else ALREADY_BOUND
+        lines = ["✅ 绑定成功。每日签到请前往星芽网站。"]
+        if legacy_order:
+            lines.append("下次可使用 /绑定 <用户名> <ID>。")
         try:
-            gift_text = await self._try_gift(openid, user_id)
+            gift_text = await self._try_gift(qq, uid)
+            if gift_text:
+                lines.append(gift_text)
         except Exception:
             logger.exception("[fineapi] 绑定成功后处理试吃奖励异常")
-            gift_text = "试吃奖励处理遇到异常，请联系管理员核对。"
-        yield event.plain_result(f"{message}\n{gift_text}" if gift_text else message)
+            lines.append("试吃奖励处理遇到异常，可发送 /试吃奖励 查询或重试。")
+        yield event.plain_result("\n".join(lines))
 
-    async def _try_gift(self, openid: str, user_id: int) -> str:
+    @filter.command("解绑", alias={"取消绑定", "unbind"})
+    async def unbind(self, event: AstrMessageEvent):
+        if not self._allowed(event):
+            return
+        try:
+            await self._ensure_ready()
+            if await self.store.delete_binding(str(event.get_sender_id()).strip()):
+                yield event.plain_result("✅ 已解除绑定。")
+            else:
+                yield event.plain_result("你还没有绑定星芽账号。")
+        except Exception:
+            logger.exception("[fineapi] 解绑异常")
+            yield event.plain_result("解绑失败：插件内部错误，请稍后重试。")
+
+    @filter.command("试吃奖励", alias={"领取试吃奖励", "领取首绑礼", "首绑礼", "领取礼物"})
+    async def claim_gift(self, event: AstrMessageEvent):
+        if not self._allowed(event):
+            return
+        qq = str(event.get_sender_id()).strip()
+        try:
+            await self._ensure_ready()
+            binding = await self.store.get_binding(qq)
+            if not binding:
+                yield event.plain_result(BIND_REQUIRED)
+                return
+            text = await self._try_gift(qq, int(binding["newapi_user_id"]))
+            yield event.plain_result(text or "当前没有可领取的试吃奖励。")
+        except Exception:
+            logger.exception("[fineapi] 领取试吃奖励异常")
+            yield event.plain_result("领取失败：插件内部错误，请稍后重试。")
+
+    @filter.command("签到")
+    async def checkin(self, event: AstrMessageEvent):
+        if not self._allowed(event):
+            return
+        site_url = self.client.base_url or DEFAULT_SITE_URL
+        yield event.plain_result(f"请前往星芽网站完成每日签到：\n{site_url}/checkin")
+
+    @filter.command("星芽帮助", alias={"芽点帮助", "帮助", "用户命令", "管理命令"})
+    async def help_cmd(self, event: AstrMessageEvent):
+        if not self._allowed(event):
+            return
+        lines = [
+            "🌱 星芽助手",
+            "/绑定 <用户名> <ID>  绑定星芽账号",
+            "/解绑  解除绑定",
+            "/试吃奖励  领取首次绑定的试吃奖励",
+            "/签到  查看站内签到链接",
+        ]
+        if self._is_admin(event):
+            lines.extend([
+                "管理员请在私聊使用：",
+                "/强制解绑 <平台用户ID>",
+                "/绑定查询 <平台用户ID或星芽ID>",
+                "/补发试吃奖励 <平台用户ID> [force]",
+            ])
+        yield event.plain_result("\n".join(lines))
+
+    # ---------- 管理命令 ----------
+
+    @filter.command("强制解绑", alias={"管理员解绑"})
+    async def admin_unbind(self, event: AstrMessageEvent, target_id: str = ""):
+        """管理员：强制解除某个平台用户的绑定。"""
+        if not self._allowed(event):
+            return
+        error = self._admin_command_error(event)
+        if error:
+            yield event.plain_result(error)
+            return
+        await self._ensure_ready()
+        target = str(target_id or "").strip()
+        if not target:
+            yield event.plain_result("用法：/强制解绑 <平台用户ID>")
+            return
+        try:
+            binding = await self.store.get_binding(target)
+            if not binding:
+                yield event.plain_result(f"平台用户 {target} 没有绑定记录。")
+                return
+            await self.store.delete_binding(target)
+            yield event.plain_result("✅ 已强制解绑。")
+        except Exception:
+            logger.exception("[fineapi] 强制解绑异常 target=%s", target)
+            yield event.plain_result("操作失败：插件内部错误。")
+
+    @filter.command("绑定查询", alias={"查询绑定"})
+    async def admin_lookup(self, event: AstrMessageEvent, keyword: str = ""):
+        """管理员：按平台用户 ID 或星芽用户 ID 查询绑定。"""
+        if not self._allowed(event):
+            return
+        error = self._admin_command_error(event)
+        if error:
+            yield event.plain_result(error)
+            return
+        await self._ensure_ready()
+        keyword = str(keyword or "").strip()
+        if not keyword:
+            yield event.plain_result("用法：/绑定查询 <平台用户ID或星芽用户ID>")
+            return
+        try:
+            binding = await self.store.find_binding(keyword)
+            if not binding:
+                if keyword.isdigit():
+                    grant = await self.store.get_gift_grant(user_id=int(keyword))
+                    if grant:
+                        state = GIFT_STATE_LABELS.get(
+                            str(grant.get("state")), str(grant.get("state"))
+                        )
+                        yield event.plain_result(
+                            "未找到当前绑定记录，但存在发放台账：\n"
+                            f"平台用户：{grant['platform_id']}\n"
+                            f"星芽用户 ID：{grant['newapi_user_id']}\n"
+                            f"状态：{state}\n"
+                            f"额度：{self._fmt_quota(grant.get('quota'))}"
+                        )
+                        return
+                yield event.plain_result(f"未找到与 {keyword} 相关的绑定记录。")
+                return
+            state = GIFT_STATE_LABELS.get(
+                str(binding.get("gift_state")), str(binding.get("gift_state"))
+            )
+            lines = [
+                f"平台用户：{binding['qq']}",
+                f"星芽账号：{binding['username']}（ID {binding['newapi_user_id']}）",
+                f"绑定时间：{self._fmt_time(binding.get('bound_at'))}",
+                f"试吃奖励：{state}",
+            ]
+            if binding.get("gift_quota"):
+                lines.append(f"礼物额度：{self._fmt_quota(binding['gift_quota'])}")
+            if binding.get("gift_reason"):
+                lines.append(f"备注：{binding['gift_reason']}")
+            yield event.plain_result("\n".join(lines))
+        except Exception:
+            logger.exception("[fineapi] 绑定查询异常 keyword=%s", keyword)
+            yield event.plain_result("查询失败：插件内部错误。")
+
+    @filter.command("补发试吃奖励", alias={"补发首绑礼", "补发礼物"})
+    async def admin_regrant(
+        self, event: AstrMessageEvent, target_id: str = "", force: str = ""
+    ):
+        """管理员：补发试吃奖励。状态异常时需加 force。"""
+        if not self._allowed(event):
+            return
+        error = self._admin_command_error(event)
+        if error:
+            yield event.plain_result(error)
+            return
+        await self._ensure_ready()
+        target = str(target_id or "").strip()
+        if not target:
+            yield event.plain_result("用法：/补发试吃奖励 <平台用户ID> [force]")
+            return
+        try:
+            binding = await self.store.get_binding(target)
+            if not binding:
+                yield event.plain_result(f"平台用户 {target} 没有绑定记录。")
+                return
+            force_flag = str(force or "").strip().lower() in {"force", "强制", "1", "true"}
+            uid = int(binding["newapi_user_id"])
+            if not force_flag and self._is_old_gift_user(uid):
+                yield event.plain_result(
+                    f"该账号为老用户（ID {uid} ≤ {self._gift_new_user_id_after()}），"
+                    "默认不发放；确需补发请加 force。"
+                )
+                return
+            text = await self._try_gift(
+                target, uid, force=force_flag, reason="manual"
+            )
+            yield event.plain_result(text or "未执行发放。")
+        except Exception:
+            logger.exception("[fineapi] 补发试吃奖励异常 target=%s", target)
+            yield event.plain_result("操作失败：插件内部错误。")
+
+    # ---------- 试吃奖励 ----------
+
+    async def _try_gift(
+        self, qq: str, user_id: int, *, force: bool = False, reason: str = "first_bind"
+    ) -> str:
         if not bool(self._cfg("gift.enabled", True)):
             return "🎁 试吃奖励未开启。"
 
-        if self._is_old_gift_user(user_id):
-            await self.store.set_gift_state(
-                openid, "skipped", reason=f"old_user<={self._gift_new_user_id_after()}",
-                user_id=user_id,
-            )
+        binding = await self.store.get_binding(qq)
+        if not binding:
+            return "找不到绑定记录，请先绑定。"
+
+        if not force and str(binding.get("gift_state") or "none") == "granted":
+            return await self._gift_already_claimed(qq)
+
+        # 老用户（ID <= 阈值）不发放试吃奖励，也不对用户提示；
+        # 仍然记录 skipped 便于管理员查询。管理员 force 可人工补发。
+        if not force and self._is_old_gift_user(int(user_id)):
+            threshold = self._gift_new_user_id_after()
+            if str(binding.get("gift_state") or "none") != "skipped":
+                await self.store.set_gift_state(
+                    qq, "skipped", quota=0, reason=f"old_user<={threshold}"
+                )
             return ""
 
-        amount_usd = self._gift_amount_usd()
+        try:
+            amount_usd = float(self._cfg("gift.amount_usd", 1.0) or 0)
+        except (TypeError, ValueError):
+            amount_usd = 0.0
         quota = usd_to_quota(amount_usd, self._quota_per_unit())
         if quota <= 0:
             return "🎁 试吃奖励金额为 0，未发放。"
 
-        reserved, state = await self.store.reserve_gift(
-            openid, user_id, quota, "first_bind", require_binding=True
-        )
-        if not reserved:
-            if state == "granted":
-                grant = await self.store.get_gift_grant(openid, user_id)
-                await self.store.set_gift_state(
-                    openid, "granted", quota=grant["quota"],
-                    reason="previously_granted", user_id=user_id,
+        # 发放台账独立于绑定关系：解绑/重绑后仍然有效，防止重复领取。
+        grant = await self.store.get_gift_grant(qq, user_id)
+        if not force and grant:
+            grant_state = str(grant.get("state") or "")
+            grant_quota = int(grant.get("quota") or quota)
+            if grant_state == "granted":
+                await self._sync_binding_gift(
+                    qq, "granted", grant_quota, "previously_granted"
                 )
-                if grant["platform_id"] == openid:
-                    return "🎁 该QQ已经领取过试吃奖励。"
-                return "🎁 试吃奖励已经领取过了。"
-            if state in {"pending", "unknown"}:
-                return "⚠️ 试吃奖励状态待核对，为避免重复发放已暂停自动领取。"
-            return "⚠️ 试吃奖励发放状态冲突，请联系管理员核对。"
+                return await self._gift_already_claimed(qq)
+            if grant_state in {"pending", "unknown"}:
+                await self._sync_binding_gift(
+                    qq, grant_state, grant_quota, "grant_exists"
+                )
+                return (
+                    "⚠️ 试吃奖励状态待核对，为避免重复发放已暂停自动领取。\n"
+                    "请联系管理员使用 /补发试吃奖励 处理。"
+                )
 
+        if force:
+            await self.store.add_log(qq, "force_gift", f"uid={user_id} quota={quota}")
+        else:
+            reserved, reserve_state = await self.store.reserve_gift(
+                qq, user_id, quota, reason
+            )
+            if not reserved:
+                if reserve_state == "granted":
+                    await self._sync_binding_gift(
+                        qq, "granted", quota, "previously_granted"
+                    )
+                    return await self._gift_already_claimed(qq)
+                if reserve_state in {"pending", "unknown"}:
+                    return (
+                        "⚠️ 试吃奖励状态待核对，为避免重复发放已暂停自动领取。\n"
+                        "请联系管理员使用 /补发试吃奖励 处理。"
+                    )
+                return "⚠️ 试吃奖励发放状态冲突，请联系管理员核对。"
+
+        await self.store.set_gift_state(qq, "pending", quota=quota, reason=reason)
         try:
-            await self.client.add_quota(user_id, quota)
+            await self.client.add_quota(int(user_id), quota)
         except NewAPIError as exc:
-            # Only release the reservation when NewAPI returned a definite rejection.
-            if exc.status == 0 or exc.status >= 500 or exc.code == "RESPONSE_INVALID":
-                await self.store.mark_gift_unknown(openid, user_id, quota, "unconfirmed_response")
+            # status=0 表示没有拿到有效 HTTP 响应（超时/连接失败），
+            # 无法确认是否已到账，标记 unknown，禁止自动重试。
+            if exc.status == 0:
+                if not force:
+                    await self.store.mark_gift_unknown(
+                        qq, user_id, quota, str(exc.message)[:200]
+                    )
                 await self.store.set_gift_state(
-                    openid, "unknown", quota=quota, reason="unconfirmed_response", user_id=user_id
+                    qq, "unknown", quota=quota, reason=str(exc.message)[:200]
                 )
-                logger.warning("[fineapi] 试吃奖励结果未知 uid=%s status=%s", user_id, exc.status)
+                logger.warning(
+                    "[fineapi] 试吃奖励结果未知 qq=%s uid=%s: %s", qq, user_id, exc.message
+                )
                 return "⚠️ 试吃奖励发放结果未知（请求超时），请联系管理员核对后再补发。"
 
+            if not force:
+                await self.store.release_gift(qq)
             await self.store.set_gift_state(
-                openid, "failed", quota=quota, reason=FIRST_BIND_GIFT, user_id=user_id
+                qq, "failed", quota=quota, reason=str(exc.message)[:200]
             )
-            await self.store.release_gift(openid)
-            logger.warning("[fineapi] 试吃奖励发放失败 uid=%s status=%s", user_id, exc.status)
+            logger.warning(
+                "[fineapi] 试吃奖励发放失败 qq=%s uid=%s status=%s: %s",
+                qq,
+                user_id,
+                exc.status,
+                exc.message,
+            )
             return "⚠️ 试吃奖励发放失败，请稍后重试或联系管理员。"
         except Exception:
-            await self.store.mark_gift_unknown(openid, user_id, quota, "unexpected_error")
+            # 未预期的异常同样不能确定是否已到账，标记 unknown 并禁止自动重试。
+            if not force:
+                await self.store.mark_gift_unknown(qq, user_id, quota, "unexpected_error")
             await self.store.set_gift_state(
-                openid, "unknown", quota=quota, reason="unexpected_error", user_id=user_id
+                qq, "unknown", quota=quota, reason="unexpected_error"
             )
-            logger.exception("[fineapi] 试吃奖励发放异常 uid=%s", user_id)
+            logger.exception("[fineapi] 试吃奖励发放异常 qq=%s uid=%s", qq, user_id)
             return "⚠️ 试吃奖励发放出现异常，请联系管理员核对。"
 
-        if not await self.store.complete_gift(openid, user_id, quota, "first_bind"):
-            logger.warning("[fineapi] 试吃奖励到账，但台账更新失败 uid=%s", user_id)
-        await self.store.set_gift_state(
-            openid, "granted", quota=quota, reason="first_bind", user_id=user_id
-        )
+        completed = await self.store.complete_gift(qq, user_id, quota, reason)
+        if not completed:
+            logger.warning(
+                "[fineapi] 发放台账写入冲突（可能已有其他账号的领取记录）qq=%s uid=%s",
+                qq,
+                user_id,
+            )
+        await self.store.set_gift_state(qq, "granted", quota=quota, reason=reason)
         return (
             f"🎁 试吃奖励已到账：{format_usd(amount_usd)}"
             f"（{format_yadian(amount_usd * 100)}）"
         )
+
+    async def _gift_already_claimed(self, qq: str) -> str:
+        grant = await self.store.get_gift_grant(platform_id=qq)
+        if grant and grant["state"] == "granted":
+            return "🎁 该QQ已经领取过试吃奖励。"
+        return "🎁 试吃奖励已经领取过了。"
+
+    async def _sync_binding_gift(
+        self, qq: str, state: str, quota: int, reason: str
+    ) -> None:
+        binding = await self.store.get_binding(qq)
+        if binding and str(binding.get("gift_state") or "none") != state:
+            await self.store.set_gift_state(qq, state, quota=quota, reason=reason)

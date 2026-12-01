@@ -1,7 +1,7 @@
-"""星芽账号查询与试吃奖励 API 客户端。
+"""星芽管理 API 客户端。
 
 只使用稳定的 Dashboard 管理接口：
-- GET  /api/xingya/qq-binding/user
+- GET  /api/user/:id
 - POST /api/user/manage   (action=add_quota, mode=add)
 
 认证：Authorization: Bearer <个人访问令牌 PAT>
@@ -12,10 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
-from urllib.parse import urlencode, urlsplit
 
 import aiohttp
-
 
 class NewAPIError(Exception):
     def __init__(self, message: str, status: int = 0, code: str = ""):
@@ -39,11 +37,6 @@ class NewAPIClient:
         if self.base_url and not self.base_url.startswith(("http://", "https://")):
             self.base_url = "https://" + self.base_url
         self.access_token = (access_token or "").strip()
-        site = urlsplit(self.base_url)
-        if not (site.scheme == "https" and site.hostname and
-                site.username is None and site.password is None and
-                not (site.query or site.fragment or site.path)):
-            self.base_url = ""
         self.admin_user_id = int(admin_user_id or 0)
         self.timeout = aiohttp.ClientTimeout(total=max(3, int(timeout_seconds or 10)))
         self._session: aiohttp.ClientSession | None = None
@@ -64,12 +57,14 @@ class NewAPIClient:
                 self._session = aiohttp.ClientSession(timeout=self.timeout)
             return self._session
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, admin_auth: bool) -> dict[str, str]:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "fineapi-qqbot/0.8.1 (AstrBot)",
+            "User-Agent": "fineapi-qqbot/0.8.2 (AstrBot)",
         }
+        if not admin_auth:
+            return headers
         headers["Authorization"] = f"Bearer {self.access_token}"
         # 仅旧版 NewAPI 需要；rc50 可填 0 不发送。
         if self.admin_user_id > 0:
@@ -95,10 +90,11 @@ class NewAPIClient:
         payload: dict[str, Any] | None = None,
         *,
         retries: int = 2,
+        admin_auth: bool = True,
     ) -> dict[str, Any]:
         if not self.base_url:
             raise NewAPIError("插件未配置站点地址（site.base_url）")
-        if not self.access_token:
+        if admin_auth and not self.access_token:
             raise NewAPIError("插件未配置访问令牌（site.access_token）")
 
         url = f"{self.base_url}{path}"
@@ -109,8 +105,8 @@ class NewAPIClient:
                 async with self._semaphore:
                     session = await self._get_session()
                     async with session.request(
-                        method, url, json=payload, headers=self._headers(),
-                        allow_redirects=False,
+                        method, url, json=payload, headers=self._headers(admin_auth),
+                        allow_redirects=admin_auth,
                     ) as resp:
                         text = await resp.text()
                         content_type = (resp.headers.get("Content-Type") or "").lower()
@@ -132,7 +128,6 @@ class NewAPIClient:
                                 f"站点返回了非 JSON 响应（HTTP {resp.status}），"
                                 "可能被 Cloudflare 拦截或地址配置错误",
                                 resp.status,
-                                "RESPONSE_INVALID",
                             )
 
                         try:
@@ -141,13 +136,10 @@ class NewAPIClient:
                             raise NewAPIError(
                                 f"站点返回无法解析的 JSON（HTTP {resp.status}）",
                                 resp.status,
-                                "RESPONSE_INVALID",
                             ) from exc
 
                         if not isinstance(data, dict):
-                            raise NewAPIError("站点返回格式异常", resp.status, "RESPONSE_INVALID")
-                        if 200 <= resp.status < 300 and type(data.get("success")) is not bool:
-                            raise NewAPIError("站点返回格式异常", resp.status, "RESPONSE_INVALID")
+                            raise NewAPIError("站点返回格式异常", resp.status)
 
                         if not 200 <= resp.status < 300 or data.get("success") is not True:
                             message = str(data.get("message") or "")
@@ -167,15 +159,10 @@ class NewAPIClient:
 
         raise NewAPIError("请求星芽站点失败") from last_error
 
-    async def lookup_binding_user(self, username: str) -> dict[str, Any]:
-        query = urlencode({"username": username})
-        data = await self._request("GET", f"/api/xingya/qq-binding/user?{query}")
+    async def get_user(self, user_id: int) -> dict[str, Any]:
+        data = await self._request("GET", f"/api/user/{int(user_id)}")
         user = data.get("data")
-        if (
-            not isinstance(user, dict) or not isinstance(user.get("username"), str)
-            or any(type(user.get(field)) is not int for field in ("id", "role", "status"))
-            or user["id"] <= 0
-        ):
+        if not isinstance(user, dict):
             raise NewAPIError("站点未返回用户信息")
         return user
 
