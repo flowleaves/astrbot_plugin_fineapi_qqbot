@@ -31,12 +31,10 @@ except ImportError:  # pragma: no cover
 PLUGIN_NAME = "astrbot_plugin_fineapi_qqbot"
 DEFAULT_SITE_URL = "https://xingya.site"
 BIND_CMD_RE = re.compile(r"/?(?:绑定ID|绑定|bind)(?:\s+(.*))?", re.IGNORECASE | re.DOTALL)
-BIND_USAGE = "用法：/绑定 <用户名> <ID>，例如 /绑定 Alice 123。ID 必须为正整数。"
-BIND_REQUIRED = "请先发送 /绑定 <用户名> <ID>。"
-BIND_MISMATCH = "绑定失败：ID 或用户名错误。"
+BIND_USAGE = "用法：/绑定 <用户名>，例如 /绑定 Alice。"
+BIND_REQUIRED = "请先发送 /绑定 <用户名>。"
+BIND_MISMATCH = "绑定失败：用户名错误。"
 ALREADY_BOUND = "你已绑定星芽账号。更换账号前请先发送 /解绑。"
-FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
-MAX_USER_ID = 2**63 - 1
 
 GIFT_STATE_LABELS = {
     "none": "未发放",
@@ -184,33 +182,6 @@ class FineAPIQQBot(Star):
             exchange_rate=float(self._cfg("ui.exchange_rate", 7.2) or 7.2),
         )
 
-    @staticmethod
-    def _parse_bind_args(
-        event: AstrMessageEvent, username_arg: str, user_id_arg: str
-    ) -> tuple[str, int, bool] | None:
-        raw = str(getattr(event, "message_str", "") or "").strip()
-        match = BIND_CMD_RE.fullmatch(raw)
-        args = (match[1] or "") if match else f"{username_arg} {user_id_arg}".strip()
-        parts = args.rsplit(None, 1)
-        if len(parts) != 2:
-            return None
-
-        username, raw_id = parts
-        digits = raw_id.translate(FULLWIDTH_DIGITS)
-        legacy_order = False
-        if not (digits.isascii() and digits.isdecimal()):
-            raw_id, username = args.split(None, 1)
-            digits = raw_id.translate(FULLWIDTH_DIGITS)
-            legacy_order = True
-
-        digits = digits.lstrip("0")
-        if not (1 <= len(digits) <= 19 and digits.isascii() and digits.isdecimal()):
-            return None
-        user_id = int(digits)
-        if user_id > MAX_USER_ID:
-            return None
-        return username, user_id, legacy_order
-
     def _admin_command_error(self, event: AstrMessageEvent) -> str | None:
         if not self._is_admin(event):
             return "该命令仅管理员可用。"
@@ -228,14 +199,15 @@ class FineAPIQQBot(Star):
     # ---------- 用户命令 ----------
 
     @filter.command("绑定", alias={"绑定ID", "bind"})
-    async def bind(self, event: AstrMessageEvent, username: str = "", user_id: str = ""):
+    async def bind(self, event: AstrMessageEvent):
         if not self._allowed(event):
             return
-        args = self._parse_bind_args(event, username, user_id)
-        if args is None:
+        raw = str(getattr(event, "message_str", "") or "").strip()
+        match = BIND_CMD_RE.fullmatch(raw)
+        username = (match[1] or "").strip() if match else ""
+        if not username or len(username) > 20:
             yield event.plain_result(BIND_USAGE)
             return
-        username, uid, legacy_order = args
         qq = str(event.get_sender_id()).strip()
 
         try:
@@ -245,9 +217,8 @@ class FineAPIQQBot(Star):
                 return
 
             try:
-                user = await self.client.get_user(uid)
+                user = await self.client.lookup_binding_user(username)
             except NewAPIError as exc:
-                # NewAPI 的 GetUser 可能用 HTTP 200 返回 GORM 的记录不存在错误。
                 if exc.status == 404 or (
                     exc.status == 200 and exc.message.strip().lower() in {
                         "record not found", "user does not exist", "用户不存在",
@@ -259,7 +230,7 @@ class FineAPIQQBot(Star):
                     yield event.plain_result("绑定失败：暂时无法查询星芽账号，请稍后重试。")
                 return
 
-            if str(user.get("id")) != str(uid) or user.get("username") != username:
+            if user["username"] != username:
                 yield event.plain_result(BIND_MISMATCH)
                 return
             if int(user.get("role") or 1) >= 10 and bool(self._cfg("binding.block_admin", True)):
@@ -269,6 +240,7 @@ class FineAPIQQBot(Star):
                 yield event.plain_result("该账号当前不可绑定。")
                 return
 
+            uid = user["id"]
             created, reason = await self.store.create_binding(qq, uid, username)
             if not created:
                 message = {
@@ -283,8 +255,6 @@ class FineAPIQQBot(Star):
             return
 
         lines = ["✅ 绑定成功。每日签到请前往星芽网站。"]
-        if legacy_order:
-            lines.append("下次可使用 /绑定 <用户名> <ID>。")
         try:
             gift_text = await self._try_gift(qq, uid)
             if gift_text:
@@ -338,7 +308,7 @@ class FineAPIQQBot(Star):
             return
         lines = [
             "🌱 星芽助手",
-            "/绑定 <用户名> <ID>  绑定星芽账号",
+            "/绑定 <用户名>  绑定星芽账号",
             "/解绑  解除绑定",
             "/试吃奖励  领取首次绑定的试吃奖励",
             "/签到  查看站内签到链接",

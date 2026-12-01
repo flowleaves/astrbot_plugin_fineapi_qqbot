@@ -63,8 +63,7 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.bot.client = SimpleNamespace(
             base_url="https://site.example",
-            checkin_configured=lambda: False,
-            get_user=AsyncMock(return_value={
+            lookup_binding_user=AsyncMock(return_value={
                 "id": 123, "username": "Alice", "role": 1, "status": 1,
             }),
         )
@@ -74,48 +73,46 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_duplicate_binding_does_not_disclose_account(self):
         self.bot.store.get_binding.return_value = {"username": "private-name", "newapi_user_id": 98765}
-        response = await self.bind("/绑定 Alice 123")
+        response = await self.bind("/绑定 Alice")
         self.assertIn("已绑定", response)
         self.assertNotIn("private-name", response)
         self.assertNotIn("98765", response)
-        self.bot.client.get_user.assert_not_awaited()
+        self.bot.client.lookup_binding_user.assert_not_awaited()
 
     async def test_bad_format_does_not_lookup_account(self):
-        for text in (
-            "/绑定", "/绑定 Alice", "/绑定 Alice abc", "/绑定 Alice ²",
-            "/绑定 Alice 0", "/绑定 Alice 9223372036854775808",
-        ):
+        for text in ("/绑定", "/绑定   ", f"/绑定 {'a' * 21}"):
             with self.subTest(text=text):
                 self.assertIn("用法", await self.bind(text))
-        self.bot.client.get_user.assert_not_awaited()
+        self.bot.client.lookup_binding_user.assert_not_awaited()
 
     async def test_tolerates_formatting_but_requires_exact_account(self):
-        response = await self.bind("  /绑定　００１２３   Alice ")
+        response = await self.bind("  /绑定　Alice  ")
         self.assertIn("绑定成功", response)
         self.assertNotIn("Alice", response)
+        self.bot.client.lookup_binding_user.assert_awaited_once_with("Alice")
         self.bot.store.create_binding.assert_awaited_once_with("test-sender", 123, "Alice")
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 alice 123"))
+        self.assertIn("用户名错误", await self.bind("/绑定 alice"))
         self.bot.store.create_binding.assert_awaited_once()
 
     async def test_preserves_username_internal_spaces(self):
-        self.bot.client.get_user.return_value["username"] = "Alice  Smith"
-        self.assertIn("绑定成功", await self.bind("绑定 Alice  Smith   123"))
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 Alice Smith 123"))
+        self.bot.client.lookup_binding_user.return_value["username"] = "Alice  Smith"
+        self.assertIn("绑定成功", await self.bind("绑定 Alice  Smith"))
+        self.assertIn("用户名错误", await self.bind("/绑定 Alice Smith"))
         self.bot.store.create_binding.assert_awaited_once_with("test-sender", 123, "Alice  Smith")
 
-    async def test_unknown_id_and_unavailable_site_have_distinct_replies(self):
-        self.bot.client.get_user.side_effect = NewAPIError("record not found", 200)
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 Alice 123"))
-        self.bot.client.get_user.side_effect = NewAPIError("private error detail", 503)
-        response = await self.bind("/绑定 Alice 123")
+    async def test_unknown_username_and_unavailable_site_have_distinct_replies(self):
+        self.bot.client.lookup_binding_user.side_effect = NewAPIError("User not found", 404)
+        self.assertIn("用户名错误", await self.bind("/绑定 Alice"))
+        self.bot.client.lookup_binding_user.side_effect = NewAPIError("private error detail", 503)
+        response = await self.bind("/绑定 Alice")
         self.assertIn("稍后重试", response)
         self.assertNotIn("private error detail", response)
 
     async def test_other_account_binding_is_checked_after_name_matches(self):
         self.bot.store.create_binding.return_value = (False, "user_bound")
-        self.assertIn("ID 或用户名错误", await self.bind("/绑定 Wrong 123"))
+        self.assertIn("用户名错误", await self.bind("/绑定 Wrong"))
         self.bot.store.create_binding.assert_not_awaited()
-        self.assertIn("已被绑定", await self.bind("/绑定 Alice 123"))
+        self.assertIn("已被绑定", await self.bind("/绑定 Alice"))
 
     async def test_admin_cannot_lookup_account_in_a_group(self):
         event = group_message("/绑定查询 123")
@@ -128,7 +125,7 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response, ["请前往星芽网站完成每日签到：\nhttps://site.example/checkin"])
         self.bot._ensure_ready.assert_not_awaited()
         self.bot.store.get_binding.assert_not_awaited()
-        self.bot.client.get_user.assert_not_awaited()
+        self.bot.client.lookup_binding_user.assert_not_awaited()
 
     async def test_legacy_direct_checkin_config_still_links_to_the_site(self):
         self.bot.config = {"checkin": {"direct_secret": "ab" * 32}}
@@ -164,12 +161,14 @@ class TrialGiftCommandsTest(unittest.IsolatedAsyncioTestCase):
         self.bot.store = Store(Path(directory.name) / "fineapi.db")
         self.addAsyncCleanup(self.bot.store.close)
         self.bot.client = SimpleNamespace(
-            get_user=AsyncMock(return_value={"id": 8989, "username": "test-new-user"}),
+            lookup_binding_user=AsyncMock(return_value={
+                "id": 8989, "username": "test-new-user", "role": 1, "status": 1,
+            }),
             add_quota=AsyncMock(),
         )
 
     async def bind_new_account(self):
-        event = group_message("/绑定 test-new-user 8989")
+        event = group_message("/绑定 test-new-user")
         return "\n".join([part async for part in self.bot.bind(event)])
 
     async def claim(self):

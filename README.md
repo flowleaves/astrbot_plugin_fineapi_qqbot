@@ -4,7 +4,7 @@ AstrBot 插件，支持 QQ 群和私聊中的星芽账号绑定、试吃奖励�
 
 | 命令 | 说明 |
 |---|---|
-| `/绑定 <用户名> <ID>` | 绑定星芽账号，例如 `/绑定 Alice 123` |
+| `/绑定 <用户名>` | 绑定星芽账号，例如 `/绑定 Alice` |
 | `/解绑` | 解除当前会话使用的平台身份与星芽账号的绑定 |
 | `/试吃奖励` | 领取或重试首次绑定的试吃奖励，兼容旧命令 `/领取首绑礼` |
 | `/签到` | 获取站内签到链接 |
@@ -14,9 +14,7 @@ AstrBot 插件，支持 QQ 群和私聊中的星芽账号绑定、试吃奖励�
 
 ## 绑定
 
-用户名和 ID 必须属于同一个星芽账号，用户名按原样匹配，区分大小写。命令容忍首尾及分隔处的多余空白、ID 的全角数字和前导零，也兼容旧的 `/绑定 123 Alice` 写法。用户名内部的字符和空格需要原样输入。两项都是数字时按「用户名在前、ID 在后」解析。
-
-参数缺失或 ID 格式不合法时提示命令用法。格式正确但账号找不到或用户名不匹配时统一提示「ID 或用户名错误」。绑定、重复绑定和解绑的回复均省略星芽账号名和 ID。建议用私聊发送绑定命令，群友可以看到你自己发在群里的命令内容。
+在星芽首页复制 `/绑定 用户名`。用户名区分大小写，内部字符和空格需要原样输入。站点按精确用户名查询账号。绑定、重复绑定和解绑的回复均省略星芽账号名和 ID。建议用私聊发送绑定命令，群友可以看到你自己发在群里的命令内容。
 
 QQ 官方机器人使用平台 OpenID，同一个人在不同群或私聊中可能有不同的 OpenID。插件以当前平台身份查询绑定，每个星芽账号只能绑定到一个平台身份。OneBot 使用 QQ 号。
 
@@ -36,7 +34,7 @@ QQ 官方机器人使用平台 OpenID，同一个人在不同群或私聊中可�
 https://github.com/flowleaves/astrbot_plugin_fineapi_qqbot
 ```
 
-在插件配置中填写 `site.base_url`（默认 `https://xingya.site`）和管理员 PAT `site.access_token`。`user:read` 用于绑定校验，`user:write` 用于发放试吃奖励。当前星芽版本可将 `site.admin_user_id` 留为 0。旧版需要 `New-Api-User` 头时填写管理员用户 ID。
+绑定需要支持 `GET /api/xingya/qq-binding/user` 的 NewAPI 版本。在插件配置中填写 `site.base_url`（默认 `https://xingya.site`）和管理员 PAT `site.access_token`。`user:read` 用于绑定校验，`user:write` 用于发放试吃奖励。当前星芽版本可将 `site.admin_user_id` 留为 0。旧版需要 `New-Api-User` 头时填写管理员用户 ID。
 
 可通过 `binding.allow_group`、`binding.allow_private` 和 `access.whitelist_groups` 限制可用会话。管理员权限来自 AstrBot 或 `access.admin_qqs`，QQ 官方机器人建议填管理员私聊时的 C2C OpenID。
 
